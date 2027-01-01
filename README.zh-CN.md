@@ -1,0 +1,45 @@
+# MediaFacet · 映棱
+
+**一个媒体内核，不止一种播放体验。**
+
+[English](README.md) · [开发流程](WORKFLOW.md)
+
+[![仓库检查](https://github.com/dongyaotalk/mediafacet/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/dongyaotalk/mediafacet/actions/workflows/check.yml)
+
+MediaFacet（映棱）计划用 Rust 构建可嵌入的音视频内核。第一步是解码本地音频，精确控制播放进度，再用原生 macOS 播放器验证这套内核。
+
+**当前处于规划阶段。** 仓库收录了设计目标、协作流程和 CI 配置。内核、SDK、命令行工具和播放器都还没有可供构建或安装的版本。
+
+## 为什么要共用一条时间轴？
+
+点击一句歌词重听，或选中一段正文听朗读，都需要找到对应的音频片段、取消上一次跳转，并让文字高亮跟上耳朵听到的内容。解码器处理到的位置可能已经比听众听到的位置提前了好几个缓冲区。
+
+映棱计划由播放会话统一估算设备正在播放的位置，各个应用自行决定怎样显示。这样，即使读者调大字号，整段文字移到了下一页，点击它仍能听到同一段录音。
+
+## 开发计划
+
+| 阶段 | 要验证的行为 |
+| --- | --- |
+| 无设备播放 | 用生成的 WAV 文件和可控时钟测试定位、暂停和片段边界。连续快速跳转三次后，只应播放最后选中的片段。 |
+| 本地音频 | 在内存用量受限的条件下读取 WAV/PCM、FLAC 和 MP3，报告跳转后实际到达的位置。 |
+| 嵌入其他应用 | 通过 MediaFacet SDK 提供安全的 Rust API 和精简的 C 接口。用 `mediafacet` 命令行工具在无窗口环境下测试同一内核。 |
+| 映棱播放器 | 用 Swift、AppKit 和 macOS 原生音频输出实现本地队列、A–B 循环、LRC 歌词同步和点击定位。 |
+| 第二个应用示例 | 将段落关联到音频片段，验证页面重新排版后仍能定位到原来的片段。 |
+
+首个预览版计划以源码形式提供给开发者自行构建。视频留待后续探索。流媒体、DRM 和 Windows 播放器不在首版范围内。
+
+## macOS 兼容目标
+
+最低部署目标为 **macOS 11.0 Big Sur**，覆盖 Intel（`x86_64`）和 Apple Silicon（`arm64`）。Rust 内核、默认依赖、SDK、命令行工具、播放器、基础音频和未来的基础视频都遵循这一目标。需要更新系统或特定硬件的可选功能应独立启用，确保基础功能仍能使用。
+
+目前两个架构都还没有 MediaFacet 在 Big Sur 上的实测结果。后续需要分别在两种架构的真机上验证播放。
+
+## 参与开发
+
+先用[任务模板](https://github.com/dongyaotalk/mediafacet/issues/new?template=work-item.yml)说明范围，再按[开发流程](WORKFLOW.md)提交变更。修改项目介绍时同步更新两份 README。[常规检查](.github/workflows/check.yml)在 Linux 上运行。[macOS 工具链检查](.github/workflows/macos.yml)单独运行，每天北京时间 11:17（03:17 UTC）定时触发，也可手动触发。普通 PR 和 `main` 推送都不会排队或等待 macOS 作业。
+
+## 许可证
+
+MediaFacet 的原创代码和文档采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可，使用者可任选其一（`MIT OR Apache-2.0`）。
+
+第三方材料沿用各自的许可证。项目参考 [TTPlayer 的固定版本](https://github.com/Sonic853/TTPlayer/tree/672790f47ef6803ca4298307530e37f1ca2ca88c)。当前仓库没有引入其实现或资源。

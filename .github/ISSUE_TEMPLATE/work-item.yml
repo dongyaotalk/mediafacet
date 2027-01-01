@@ -1,0 +1,57 @@
+name: Implementation task / 开发任务
+description: Define the scope and verification plan for one pull request.
+title: "MediaFacet [Task] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check existing tasks first. A maintainer applies the `claimed` label after reviewing the scope.
+        请先检查重复任务，由维护者确认范围并添加 `claimed` 标签。
+  - type: input
+    id: task
+    attributes:
+      label: Task ID
+      description: Use a stable lowercase slug. / 使用小写字母、数字和连字符。
+      placeholder: workspace-baseline
+    validations:
+      required: true
+  - type: input
+    id: owner
+    attributes:
+      label: Owner
+      description: GitHub login of the PR author. / 提交 PR 的账号。
+      placeholder: "@username"
+    validations:
+      required: true
+  - type: input
+    id: branch
+    attributes:
+      label: Branch
+      description: Exact source branch. / 完整任务分支名。
+      placeholder: feat/workspace-baseline
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Allowed write files
+      description: One exact relative path per line. Include both paths for renames. / 每行一个相对文件路径，重命名时列出新旧路径，不使用通配符。
+      placeholder: |
+        README.md
+        README.zh-CN.md
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and evidence
+      description: Describe the use case or reproduction. Include relevant sources. / 说明使用场景或复现步骤，列明参考来源。
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: List observable outcomes, tests and exclusions. / 列出可验证的结果、测试和范围外事项。
+    validations:
+      required: true

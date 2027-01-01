@@ -1,0 +1,35 @@
+# Local reference checkout and private planning documents
+/TTPlayer/
+/MediaFacet-技术评估与开发方案-*.md
+/MediaFacet-Codex开发提示词手册-*.md
+/private/
+
+# Local settings
+.codex/
+
+# Rust, Swift and Xcode outputs
+/target/
+/out/
+/dist/
+.build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.dSYM/
+
+# Local environment, signing material and editor files
+.DS_Store
+._*
+.idea/
+.vscode/
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.log
+*.tmp
+*.swp
+__pycache__/
+.venv/
