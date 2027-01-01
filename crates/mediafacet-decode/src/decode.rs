@@ -248,6 +248,39 @@ impl BoundedDecoder {
         )? {
             return Ok(Some(block));
         }
+        if self.read_packet(None)?.is_none() {
+            return Ok(None);
+        }
+        self.pending.take_block(
+            self.limits.max_frames_per_block,
+            self.summary.format.sample_rate,
+        )
+    }
+
+    /// Decode one whole codec packet into the producer's fixed scratch buffer.
+    /// Returns its source timestamp and frame count. Unlike `decode_next`, this
+    /// never fills PendingFrames or creates an intermediate interleaved copy.
+    /// Do not switch modes with pending PCM. A packet too large for the budget
+    /// consumes that packet and fails the stream before writing to the slice.
+    pub fn decode_packet_into(
+        &mut self,
+        interleaved: &mut [f32],
+    ) -> Result<Option<(MediaTime, usize)>, DecodeError> {
+        if self.pending.remaining_frames() != 0
+            || interleaved.is_empty()
+            || !interleaved
+                .len()
+                .is_multiple_of(usize::from(self.summary.format.channels))
+        {
+            return Err(DecodeError::InvalidLimits);
+        }
+        self.read_packet(Some(interleaved))
+    }
+
+    fn read_packet(
+        &mut self,
+        target: Option<&mut [f32]>,
+    ) -> Result<Option<(MediaTime, usize)>, DecodeError> {
         if self.eof {
             return Ok(None);
         }
@@ -326,22 +359,41 @@ impl BoundedDecoder {
                 .checked_add(frames as u64)
                 .ok_or(DecodeError::CorruptTimestamp)?;
 
-            self.pending.samples.clear();
-            audio_buf.copy_to_vec_interleaved::<f32>(&mut self.pending.samples);
-            self.pending.channels = channels;
-            self.pending.frame_offset = 0;
-            self.pending.total_frames = frames;
-            self.pending.base_frame = start_frame;
-
-            return self.pending.take_block(
-                self.limits.max_frames_per_block,
-                self.summary.format.sample_rate,
-            );
+            if let Some(target) = target {
+                let count = frames * channels;
+                if count > target.len() {
+                    return Err(DecodeError::BudgetExceeded {
+                        limit: (target.len() / channels) as u64,
+                    });
+                }
+                audio_buf.copy_to_slice_interleaved::<f32, _>(&mut target[..count]);
+            } else {
+                self.pending.samples.clear();
+                audio_buf.copy_to_vec_interleaved::<f32>(&mut self.pending.samples);
+                self.pending.channels = channels;
+                self.pending.frame_offset = 0;
+                self.pending.total_frames = frames;
+                self.pending.base_frame = start_frame;
+            }
+            return Ok(Some((
+                FrameCount::new(start_frame)?.at_rate(self.summary.format.sample_rate)?,
+                frames,
+            )));
         }
     }
 
-    /// Seek to `target` in accurate packet mode, resetting decoder state and reporting the landed cursor.
+    /// Seek in accurate packet mode, trimming the WAV prefix for block readers.
     pub fn seek(&mut self, target: MediaTime) -> Result<SeekOutcome, DecodeError> {
+        self.seek_impl(target, true)
+    }
+
+    /// Land on a packet boundary without decoding a WAV prefix into PendingFrames.
+    /// The caller of `decode_packet_into` trims in its own scratch buffer.
+    pub fn seek_packet(&mut self, target: MediaTime) -> Result<SeekOutcome, DecodeError> {
+        self.seek_impl(target, false)
+    }
+
+    fn seek_impl(&mut self, target: MediaTime, trim_wav: bool) -> Result<SeekOutcome, DecodeError> {
         if let Some(duration) = self.selected_track().track.duration
             && target > duration
         {
@@ -374,7 +426,7 @@ impl BoundedDecoder {
 
         // Symphonia's WavReader aligns seeks to its synthetic packet boundary; trim the single
         // containing PCM packet so WAV seeking lands accurately at the requested input frame.
-        if self.summary.container == ContainerFormat::Wav {
+        if trim_wav && self.summary.container == ContainerFormat::Wav {
             let target_ticks = target_in_track.ticks();
             if target_ticks > landed_ticks {
                 let mut to_skip = usize::try_from(target_ticks - landed_ticks)

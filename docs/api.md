@@ -1,9 +1,9 @@
-# MediaFacet Headless Engine & CLI API (M05)
+# MediaFacet Headless Engine & CLI API (M05–M06)
 
 `mediafacet-engine` implements a window-free, audio-device-free playback session (`Session`), monotonic request/generation cancellation, bounded PCM and event queues, half-open `[start, end)` segment clamping, application-only linear volume gain, and a controllable `NullSink`. `mediafacet-cli` (`mediafacet`) drives the exact same engine state machine from the command line.
 
 > [!IMPORTANT]
-> In M05, every playback path targets `OutputMode::HeadlessNullSink` with `audible_output = false`. MediaFacet does **not** open CoreAudio/AudioUnit hardware or claim audible audio output in this milestone.
+> The default session and CLI use `OutputMode::HeadlessNullSink`. [M06](#simulated-real-time-output-m06) adds `OutputMode::HeadlessCallback`. Both outputs are simulated and report `audible_output = false`.
 
 ## State Machine
 
@@ -116,3 +116,56 @@ cargo run --locked -p mediafacet-cli --bin mediafacet -- simulate crates/mediafa
 `simulate` applies requested positions in order before starting playback. A final seek to the exact track or segment end succeeds with zero rendered frames. A position beyond the end is rejected.
 
 Successful `probe` and `simulate` runs print `output_mode=HeadlessNullSink` and `audible_output=false`. Missing or malformed files exit with a non-zero status code and write an error message to `stderr`.
+
+## Simulated real-time output (M06)
+
+Use `Session::with_realtime` to select `OutputMode::HeadlessCallback` for the session's lifetime. It returns a unique `transport::Renderer`. `submit_to_sink` and `advance_frames` belong to the M05 mode. Use the renderer exclusively for this session. The simulation always reports `audible_output = false`. [ADR 0003](adr/0003-realtime.md) defines ownership, storage, memory ordering, recovery and verification limits.
+
+```rust
+use mediafacet_engine::{EngineError, PlaybackState, Session, SessionLimits};
+use mediafacet_engine::transport::OutputFormat;
+
+fn simulate_one_period(path: &std::path::Path) -> Result<(), EngineError> {
+    let format = OutputFormat {
+        sample_rate: 48_000,
+        channels: 2,
+        max_callback_frames: 512,
+    };
+    let (session, mut renderer) = Session::with_realtime(SessionLimits::default(), format)?;
+    session.open_path(path)?;
+    let ready = session.wait_settled();
+    if let Some(error) = ready.last_error {
+        return Err(error);
+    }
+    assert_eq!(ready.state, PlaybackState::Ready);
+    session.play()?;
+    let primed = session.wait_for_buffered_frames(session.transport_stats()?.geometry.prefill);
+    if let Some(error) = primed.last_error {
+        return Err(error);
+    }
+    let mut samples = [0.0_f32; 512 * 2];
+    let buffer = renderer.buffer(&mut samples)?;
+
+    // Only this line runs in the simulated callback.
+    let report = renderer.render(buffer);
+
+    // Simulate presentation immediately on the control side.
+    session.present_callback(report)?;
+    session.close()?;
+    Ok(())
+}
+```
+
+### Negotiation and requests
+
+- Set a fixed rate of 8–96 kHz, one or two interleaved f32 channels and a maximum period of 1–16,384 frames. Open fails asynchronously with `OutputFormatMismatch` on a source mismatch. Recreate the session to change format. No resampling, channel mapping or hardware volume operations occur.
+- Prepare each caller-owned slice with `Renderer::buffer` outside the callback. An extent over 32,768 samples is zeroed and rejected there. `render` derives the actual frame count from the slice. Misaligned or over-period requests return `InvalidRequest` with the entire output zeroed. Counters use complete frames. Empty requests consume nothing. Inactive pulls return silence. Gain is sampled once per active pull. A muted source frame still counts as media.
+- `Playing` means playback has started. Readiness depends on `geometry.prefill`, the priming flag and EOF. `wait_for_buffered_frames` is an off-thread simulation aid and can return early at EOF or when credit runs out. Always inspect the returned depth and errors. In priming, withhold media until the target is reachable or EOF is known. Media pulls keep valid samples and zero a short suffix. `Drained` means the last media was submitted. The session reaches `Ended` only after presentation.
+- For already prepared PCM, `transport::channel(format, limits, generation)` returns a paused `Producer` and `Renderer`. Start via `set_running(true)`. Retain any suffix excluded by the frame count returned by `push`. Call `end_input` after the final accepted frame. Confirm monotone generation-relative media totals with `confirm_presented`. `reset` requires a strictly newer generation and leaves the producer paused.
+
+### Clock, diagnostics and shutdown
+
+- `snapshot` and `transport_stats` collect the submission cursor off RT. The worker reports the usable packet end as Decoded and the published prefix end as Queued. Submitted is the end of the copied media. Presented requires feedback. A callback's `generation()` and `submitted()` are immutable. Pass the original report to `present_callback` when those frames have actually played. Zero-media reports never move the clock. For delayed feedback use `report_presented` with the original clock key, absolute source time and confidence. Deliver feedback independently of new media requests, including the last period. Preserve pending reports while paused or interrupted and resume feedback on recovery.
+- `TransportStats` gives per-generation submitted and presented totals, queued, staged and pending frames, connection, priming and EOF. `latency` is pending source duration, excluding device scheduling. Lifetime peaks and counters cover queue and pending depth, copied media, padded silence, underruns, refill recoveries, reconnections, invalid requests and discarded staged/unread frames. Independent counters may change during sampling. Stale worker completions and rejected reports have separate session counters.
+- During active playback, `set_output_connected(false)` interrupts submission. Reconnect with `set_output_connected(true)`, then `recover_sink()`. Reopening while disconnected still requires reconnection before play. For discontinuities use seek or replacement. Accepted generation changes retire all unsubmitted old audio before returning. Already committed periods remain the host's responsibility.
+- Keep event draining, stop, close, join and both endpoint drops on the control side. Return the renderer only after the last callback exits. Stop allows reopening. Close is permanent. While waiting for shutdown, an uncooperative input reader can delay worker exit.

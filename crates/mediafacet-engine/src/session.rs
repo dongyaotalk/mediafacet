@@ -1,5 +1,6 @@
 //! Headless playback session API, command dispatch, snapshot inspection and EOF drain.
 
+use crate::transport::{self, OutputFormat, RenderReport, Renderer, TransportStats};
 use crate::worker::{
     InFlightRequest, MediaInput, SessionInner, SharedSession, WorkerHandle, WorkerJob,
 };
@@ -19,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Headless playback session driving a dedicated decode worker and a controllable [`NullSink`].
+/// Headless playback session driving a decode worker and either a [`NullSink`] or [`Renderer`].
 pub struct Session {
     shared: Arc<SharedSession>,
     worker: Mutex<WorkerHandle>,
@@ -29,7 +30,10 @@ impl Session {
     /// Create a new idle session with explicit limits and sink handle.
     pub fn new(limits: SessionLimits, sink: NullSink) -> Result<Self, EngineError> {
         limits.validate()?;
-        let session_id = SessionId::new(NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed))?;
+        let id = NEXT_SESSION_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| EngineError::Overflow)?;
+        let session_id = SessionId::new(id)?;
         let generation = Generation::new(1)?;
         let events = BoundedEventQueue::new(limits.max_event_queue)?;
 
@@ -37,6 +41,7 @@ impl Session {
             session_id,
             limits,
             sink,
+            transport: None,
             state: PlaybackState::Idle,
             generation,
             next_request_id: 1,
@@ -77,6 +82,113 @@ impl Session {
             shared,
             worker: Mutex::new(WorkerHandle::empty()),
         })
+    }
+
+    /// Use a dedicated simulated callback instead of the M05 NullSink. The
+    /// negotiated rate and channel count must match each opened source.
+    pub fn with_realtime(
+        limits: SessionLimits,
+        format: OutputFormat,
+    ) -> Result<(Self, Renderer), EngineError> {
+        let session = Self::new(limits, NullSink::new())?;
+        let mut inner = session
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (writer, mut renderer) = transport::worker_channel(format, limits, inner.generation)?;
+        renderer.session_id = Some(inner.session_id);
+        inner.transport = Some(writer);
+        drop(inner);
+        Ok((session, renderer))
+    }
+
+    /// Collect callback counters and advance Submitted on the control thread.
+    pub fn transport_stats(&self) -> Result<TransportStats, EngineError> {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let stats = inner.collect_output()?.ok_or(EngineError::InvalidState {
+            state: inner.state,
+            operation: "transport_stats",
+        })?;
+        self.shared.condvar.notify_all();
+        Ok(stats)
+    }
+
+    /// Confirm that a specific simulated callback has been presented. A device
+    /// adapter may instead feed delayed positions through report_presented.
+    pub fn present_callback(&self, report: RenderReport) -> Result<(), EngineError> {
+        let (key, base, ticks) = {
+            let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if report.session_id != Some(inner.session_id) || report.generation != inner.generation
+            {
+                inner.rejected_stale_reports = inner.rejected_stale_reports.saturating_add(1);
+                return Err(EngineError::Timeline(TimelineError::StaleGeneration));
+            }
+            if report.media_frames == 0 {
+                return Ok(());
+            }
+            let clock = inner
+                .clock
+                .as_ref()
+                .ok_or(EngineError::Timeline(TimelineError::StaleGeneration))?
+                .snapshot();
+            let rate = inner
+                .format
+                .ok_or(EngineError::OutputFormatMismatch)?
+                .sample_rate;
+            let ticks = clock
+                .anchor
+                .to_frames(rate, Rounding::Ceil)?
+                .get()
+                .checked_add(i64::try_from(report.submitted).map_err(|_| EngineError::Overflow)?)
+                .ok_or(EngineError::Overflow)?;
+            (clock.key, TimeBase::from_rate(rate)?, ticks)
+        };
+        self.report_presented(key, ticks, base, Confidence::Exact)
+    }
+
+    /// Suspend callback admission on endpoint loss. Reconnection needs an
+    /// explicit recover_sink command and does not discard pending media.
+    pub fn set_output_connected(&self, connected: bool) -> Result<(), EngineError> {
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.state == PlaybackState::Closed {
+            return Err(EngineError::Closed);
+        }
+        if inner.transport.is_none() || inner.stopping {
+            return Err(EngineError::InvalidState {
+                state: inner.state,
+                operation: "set_output_connected",
+            });
+        }
+        if connected {
+            inner.transport.as_mut().unwrap().set_connected(true);
+        } else {
+            if !matches!(
+                inner.state,
+                PlaybackState::Playing | PlaybackState::Buffering
+            ) {
+                return Err(EngineError::InvalidState {
+                    state: inner.state,
+                    operation: "disconnect",
+                });
+            }
+            inner.require_events(PlaybackState::Interrupted, 1)?;
+            inner.transport.as_mut().unwrap().set_connected(false);
+            inner.collect_output()?;
+            inner.resume_after_interrupt = true;
+            inner.last_error = Some(EngineError::SinkDisconnected);
+            if let Some(clock) = inner.clock.as_mut() {
+                clock.set_state(ClockState::Underrun);
+            }
+            let generation = inner.generation;
+            inner.push_event(SessionEvent::Error {
+                generation,
+                error: EngineError::SinkDisconnected,
+            });
+            inner.transition_to(PlaybackState::Interrupted);
+        }
+        self.shared.condvar.notify_all();
+        Ok(())
     }
 
     /// Create a new idle session using default [`SessionLimits`] and a fresh [`NullSink`].
@@ -150,6 +262,7 @@ impl Session {
         self.shared
             .active_generation
             .store(next_gen.get(), Ordering::Release);
+        inner.retire_output()?;
         inner.source_id = Some(source_id);
         inner.summary = None;
         inner.selected_track = None;
@@ -249,6 +362,9 @@ impl Session {
         if inner.state == PlaybackState::Closed {
             return Err(EngineError::Closed);
         }
+        if inner.transport.is_some() && !inner.output_connected() {
+            return Err(EngineError::SinkDisconnected);
+        }
         let next = match inner.state {
             PlaybackState::Ready | PlaybackState::Paused => inner.resume_state(),
             state => state,
@@ -303,6 +419,10 @@ impl Session {
 
         match inner.state {
             PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Ready => {
+                if let Some(writer) = &mut inner.transport {
+                    writer.set_running(false);
+                    inner.collect_output()?;
+                }
                 if let Some(clock) = inner.clock.as_mut() {
                     clock.set_state(ClockState::Paused);
                 }
@@ -481,6 +601,7 @@ impl Session {
         self.shared
             .active_generation
             .store(new_key.generation.get(), Ordering::Release);
+        inner.retire_output()?;
         inner.clear_pcm_queue();
         inner.resume_after_seek = resume_after;
         inner.last_error = None;
@@ -519,6 +640,9 @@ impl Session {
             return Err(EngineError::Closed);
         }
         inner.require_events(inner.state, 1)?;
+        if let Some(writer) = &mut inner.transport {
+            writer.set_volume(normalized)?;
+        }
         inner.volume = normalized;
         let request_id = inner.allocate_request_id()?;
         inner.push_event(SessionEvent::CommandFinished {
@@ -548,6 +672,7 @@ impl Session {
             self.shared
                 .active_generation
                 .store(next_gen.get(), Ordering::Release);
+            inner.retire_output()?;
             inner.pending_job = None;
             inner.stopping = true;
             self.shared.condvar.notify_all();
@@ -599,6 +724,7 @@ impl Session {
             self.shared
                 .active_generation
                 .store(next_gen.get(), Ordering::Release);
+            inner.retire_output()?;
             inner.pending_job = None;
             inner.stopping = true;
             self.shared.condvar.notify_all();
@@ -642,7 +768,7 @@ impl Session {
                 operation: "recover_sink",
             });
         }
-        if !inner.sink.is_connected() {
+        if !inner.output_connected() {
             return Err(EngineError::SinkDisconnected);
         }
         let next = if inner.resume_after_interrupt {
@@ -698,7 +824,17 @@ impl Session {
     /// `Buffering`/`Playing`.
     pub fn wait_for_buffered_frames(&self, min_frames: usize) -> SessionSnapshot {
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while inner.queued_frames < min_frames
+        // The callback never wakes a condvar. Control may observe a pull
+        // before the next presentation report and request an early refill.
+        if inner.transport.is_some() {
+            self.shared.condvar.notify_all();
+        }
+        while inner
+            .transport
+            .as_ref()
+            .map_or(inner.queued_frames, |t| t.stats().queued_frames)
+            < min_frames
+            && !inner.stopping
             && !inner.decoder_eof
             && matches!(
                 inner.state,
@@ -732,7 +868,7 @@ impl Session {
         if inner.stopping {
             return Err(EngineError::Timeline(TimelineError::StaleGeneration));
         }
-        if inner.state != PlaybackState::Playing {
+        if inner.transport.is_some() || inner.state != PlaybackState::Playing {
             return Err(EngineError::InvalidState {
                 state: inner.state,
                 operation: "submit_to_sink",
@@ -840,6 +976,13 @@ impl Session {
         if inner.stopping {
             return Err(EngineError::Timeline(TimelineError::StaleGeneration));
         }
+        if inner
+            .clock
+            .as_ref()
+            .is_some_and(|c| c.snapshot().key == key)
+        {
+            inner.collect_output()?;
+        }
         let Some(clock) = inner.clock.as_mut() else {
             inner.rejected_stale_reports = inner.rejected_stale_reports.saturating_add(1);
             return Err(EngineError::Timeline(TimelineError::StaleGeneration));
@@ -864,6 +1007,17 @@ impl Session {
 
         let snap = clock.snapshot();
         let pos = snap.position();
+        if let Some(writer) = &mut inner.transport {
+            let rate = writer.geometry().format.sample_rate;
+            let start = snap.anchor.to_frames(rate, Rounding::Ceil)?.get();
+            let consumed = pos
+                .to_frames(rate, Rounding::Floor)?
+                .get()
+                .saturating_sub(start)
+                .max(0);
+            writer.confirm_presented(key.generation, consumed as u64)?;
+            self.shared.condvar.notify_all();
+        }
         let buffered = inner.queued_frames;
         let gen_id = inner.generation;
         inner.push_event(SessionEvent::Progress {
@@ -910,6 +1064,9 @@ impl Drop for Session {
             {
                 let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner.stopping = true;
+                if let Some(writer) = &mut inner.transport {
+                    writer.set_running(false);
+                }
                 if let Ok(next_gen) = inner.generation.next() {
                     inner.generation = next_gen;
                     self.shared

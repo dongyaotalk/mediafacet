@@ -153,6 +153,7 @@ pub(crate) struct SessionInner {
     pub(crate) session_id: SessionId,
     pub(crate) limits: SessionLimits,
     pub(crate) sink: NullSink,
+    pub(crate) transport: Option<crate::transport::Producer>,
     pub(crate) state: PlaybackState,
     pub(crate) generation: Generation,
     pub(crate) next_request_id: u64,
@@ -202,6 +203,60 @@ impl SessionInner {
         Ok(id)
     }
 
+    /// Called under the session mutex, which serializes control with publication.
+    pub(crate) fn retire_output(&mut self) -> Result<(), EngineError> {
+        if let Some(writer) = &mut self.transport {
+            writer.reset(self.generation)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn output_connected(&self) -> bool {
+        self.transport
+            .as_ref()
+            .map_or_else(|| self.sink.is_connected(), |t| t.stats().connected)
+    }
+
+    /// Collect the callback's cursor off RT. Its clock is anchored at the
+    /// first whole source frame at or after the requested position.
+    pub(crate) fn collect_output(
+        &mut self,
+    ) -> Result<Option<crate::transport::TransportStats>, EngineError> {
+        let Some(writer) = &self.transport else {
+            return Ok(None);
+        };
+        let stats = writer.stats();
+        self.queued_frames = stats.queued_frames;
+        self.queued_bytes =
+            stats.queued_frames * usize::from(stats.geometry.format.channels) * size_of::<f32>();
+        if let Some(clock) = self.clock.as_mut()
+            && stats.submitted != 0
+            && clock.snapshot().state == ClockState::Running
+        {
+            let snap = clock.snapshot();
+            let rate = stats.geometry.format.sample_rate;
+            let start = snap.anchor.to_frames(rate, Rounding::Ceil)?.get();
+            let end = start
+                .checked_add(i64::try_from(stats.submitted).map_err(|_| EngineError::Overflow)?)
+                .ok_or(EngineError::Overflow)?;
+            clock.report(
+                snap.key,
+                Progress::Submitted(FrameCount::new(end)?.at_rate(rate)?),
+            )?;
+        }
+        Ok(Some(stats))
+    }
+
+    fn mark_eof(&mut self) {
+        self.decoder_eof = true;
+        if let Some(writer) = &mut self.transport {
+            writer
+                .end_input(self.generation)
+                .expect("current worker generation");
+        }
+        self.finish_if_drained();
+    }
+
     pub(crate) fn clear_pcm_queue(&mut self) {
         self.pcm_queue.clear();
         self.queued_frames = 0;
@@ -213,6 +268,12 @@ impl SessionInner {
         let Some(fmt) = self.format else {
             return 0;
         };
+        if let Some(writer) = &self.transport {
+            let stats = writer.stats();
+            return writer
+                .free_frames()
+                .min(stats.geometry.prefill.saturating_sub(stats.queued_frames));
+        }
         self.limits
             .target_buffer_frames(fmt.sample_rate, fmt.channels)
             .saturating_sub(self.queued_frames)
@@ -222,7 +283,7 @@ impl SessionInner {
     /// generation (seek to end) has no presentation callback to wait for.
     pub(crate) fn finish_if_drained(&mut self) {
         if !self.decoder_eof
-            || !self.pcm_queue.is_empty()
+            || self.queued_frames != 0
             || !matches!(
                 self.state,
                 PlaybackState::Buffering | PlaybackState::Playing
@@ -294,6 +355,12 @@ impl SessionInner {
     pub(crate) fn transition_to(&mut self, next: PlaybackState) {
         let prev = self.state;
         if prev != next {
+            if let Some(writer) = &mut self.transport {
+                writer.set_running(matches!(
+                    next,
+                    PlaybackState::Playing | PlaybackState::Buffering
+                ));
+            }
             self.state = next;
             self.push_event(SessionEvent::StateChanged {
                 generation: self.generation,
@@ -313,7 +380,8 @@ impl SessionInner {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> SessionSnapshot {
+    pub(crate) fn snapshot(&mut self) -> SessionSnapshot {
+        let collection_error = self.collect_output().err();
         SessionSnapshot {
             session_id: self.session_id,
             state: self.state,
@@ -324,7 +392,11 @@ impl SessionInner {
             format: self.format,
             segment: self.segment,
             volume: self.volume,
-            output_mode: OutputMode::HeadlessNullSink,
+            output_mode: if self.transport.is_some() {
+                OutputMode::HeadlessCallback
+            } else {
+                OutputMode::HeadlessNullSink
+            },
             audible_output: false,
             clock: self.clock.as_ref().map(FakeClock::snapshot),
             queued_frames: self.queued_frames,
@@ -336,8 +408,8 @@ impl SessionInner {
             rejected_stale_reports: self.rejected_stale_reports,
             coalesced_progress_events: self.events.coalesced_progress_count(),
             worker_alive: self.worker_alive,
-            sink_connected: self.sink.is_connected(),
-            last_error: self.last_error.clone(),
+            sink_connected: self.output_connected(),
+            last_error: collection_error.or_else(|| self.last_error.clone()),
         }
     }
 }
@@ -390,41 +462,81 @@ impl WorkerHandle {
     }
 }
 
+// The PCM lives in the worker's single scratch buffer until all slices
+// have been published. The consumer never owns a second, partially read block.
 struct StashedBlock {
     generation: Generation,
     start_frame: i64,
     sample_rate: u32,
     channels: u8,
-    samples: Vec<f32>,
     frame_offset: usize,
     total_frames: usize,
 }
 
 impl StashedBlock {
     fn remaining_frames(&self) -> usize {
-        self.total_frames.saturating_sub(self.frame_offset)
+        self.total_frames - self.frame_offset
     }
 
-    fn take_up_to(&mut self, max_frames: usize) -> Option<QueuedBlock> {
-        let remaining = self.remaining_frames();
-        if remaining == 0 || max_frames == 0 {
-            return None;
-        }
-        let take = remaining.min(max_frames);
+    fn commit(&mut self, inner: &mut SessionInner, samples: &[f32]) -> Result<(), EngineError> {
         let ch = usize::from(self.channels);
-        let start_frame = self.start_frame + self.frame_offset as i64;
-        let samples =
-            self.samples[self.frame_offset * ch..(self.frame_offset + take) * ch].to_vec();
-        self.frame_offset += take;
-        Some(QueuedBlock {
-            generation: self.generation,
-            start_frame,
-            sample_rate: self.sample_rate,
-            channels: self.channels,
-            samples,
-            frame_offset: 0,
-            total_frames: take,
-        })
+        let take = self
+            .remaining_frames()
+            .min(inner.free_pcm_frames())
+            .min(inner.limits.decode.max_frames_per_block);
+        let end = self.frame_offset + take;
+        let slice = &samples[self.frame_offset * ch..end * ch];
+        let first = self
+            .start_frame
+            .checked_add(self.frame_offset as i64)
+            .ok_or(EngineError::Overflow)?;
+        if let Some(writer) = &mut inner.transport {
+            let clock = inner.clock.as_mut().expect("active playback clock");
+            let snap = clock.snapshot();
+            if first
+                != snap
+                    .queued
+                    .to_frames(self.sample_rate, Rounding::Ceil)?
+                    .get()
+            {
+                return Err(EngineError::Decode(
+                    mediafacet_decode::DecodeError::CorruptTimestamp,
+                ));
+            }
+            let timestamp = |offset: usize| {
+                let frame = self
+                    .start_frame
+                    .checked_add(offset as i64)
+                    .ok_or(EngineError::Overflow)?;
+                Ok::<_, EngineError>(FrameCount::new(frame)?.at_rate(self.sample_rate)?)
+            };
+            clock.report(snap.key, Progress::Decoded(timestamp(self.total_frames)?))?;
+            clock.report(snap.key, Progress::Queued(timestamp(end)?))?;
+            let pushed = writer.push(self.generation, slice)?;
+            debug_assert_eq!(pushed, take);
+            let stats = writer.stats();
+            inner.peak_queued_frames = stats.peak_queued_frames;
+            inner.peak_queued_bytes = stats.peak_queued_frames * ch * size_of::<f32>();
+            inner.collect_output()?;
+            if inner.state == PlaybackState::Buffering {
+                inner.transition_to(PlaybackState::Playing);
+            }
+        } else {
+            commit_queued_block(
+                inner,
+                QueuedBlock {
+                    generation: self.generation,
+                    start_frame: first,
+                    sample_rate: self.sample_rate,
+                    channels: self.channels,
+                    samples: slice.to_vec(),
+                    frame_offset: 0,
+                    total_frames: take,
+                },
+            )?;
+        }
+        self.frame_offset = end;
+        Ok(())
     }
 }
 
@@ -490,6 +602,17 @@ fn worker_loop(shared: Arc<SharedSession>) {
     let mut prefix_trim_active = false;
     let mut eof_reached = false;
     let mut stashed: Option<StashedBlock> = None;
+    let geometry = shared
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .transport
+        .as_ref()
+        .map(|producer| producer.geometry());
+    let mut samples = match geometry {
+        Some(g) => vec![0.0; g.scratch * usize::from(g.format.channels)],
+        None => Vec::new(),
+    };
 
     loop {
         let next_action = {
@@ -524,36 +647,30 @@ fn worker_loop(shared: Arc<SharedSession>) {
                 // Commit any stashed block slices while playback is active and queue has room.
                 if is_active_play && matches_gen && inner.free_pcm_frames() > 0 {
                     if let Some(stash) = stashed.as_mut() {
-                        let free = inner.free_pcm_frames();
-                        if let Some(slice) = stash.take_up_to(free) {
-                            let push_res = commit_queued_block(&mut inner, slice);
-                            if stash.remaining_frames() == 0 {
-                                stashed = None;
-                                if eof_reached {
-                                    inner.decoder_eof = true;
-                                }
+                        if let Err(err) = stash.commit(&mut inner, &samples) {
+                            inner.last_error = Some(err.clone());
+                            if let Some(clock) = inner.clock.as_mut() {
+                                clock.set_state(ClockState::Paused);
                             }
-                            if let Err(err) = push_res {
-                                inner.last_error = Some(err.clone());
-                                if let Some(clock) = inner.clock.as_mut() {
-                                    clock.set_state(ClockState::Paused);
-                                }
-                                inner.transition_to(PlaybackState::Failed);
-                                let cur_gen = inner.generation;
-                                inner.push_event(SessionEvent::Error {
-                                    generation: cur_gen,
-                                    error: err,
-                                });
+                            inner.transition_to(PlaybackState::Failed);
+                            let generation = inner.generation;
+                            inner.push_event(SessionEvent::Error {
+                                generation,
+                                error: err,
+                            });
+                        } else if stash.remaining_frames() == 0 {
+                            stashed = None;
+                            if eof_reached {
+                                inner.mark_eof();
                             }
-                            shared.condvar.notify_all();
-                            continue;
                         }
+                        shared.condvar.notify_all();
+                        continue;
                     }
 
                     if stashed.is_none() && decoder.is_some() && !inner.decoder_eof {
                         if eof_reached {
-                            inner.decoder_eof = true;
-                            inner.finish_if_drained();
+                            inner.mark_eof();
                             shared.condvar.notify_all();
                             continue;
                         }
@@ -585,7 +702,15 @@ fn worker_loop(shared: Arc<SharedSession>) {
                 effective_start_frame = 0;
                 effective_end_frame = None;
 
-                let opened = open_input(input, options);
+                let opened = open_input(input, options).and_then(|dec| {
+                    if let Some(g) = geometry
+                        && (dec.format().sample_rate != g.format.sample_rate
+                            || dec.format().channels != g.format.channels)
+                    {
+                        return Err(EngineError::OutputFormatMismatch);
+                    }
+                    Ok(dec)
+                });
                 let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if inner.stopping {
                     drop(opened);
@@ -693,9 +818,13 @@ fn worker_loop(shared: Arc<SharedSession>) {
                                 if eff_end.is_some_and(|end_f| eff_start >= end_f) {
                                     Ok((target_frame, dur_frames))
                                 } else {
-                                    dec.seek(target)
-                                        .map(|_| (target_frame, dur_frames))
-                                        .map_err(EngineError::from)
+                                    (if geometry.is_some() {
+                                        dec.seek_packet(target)
+                                    } else {
+                                        dec.seek(target)
+                                    })
+                                    .map(|_| (target_frame, dur_frames))
+                                    .map_err(EngineError::from)
                                 }
                             }
                             Err(err) => Err(err),
@@ -786,7 +915,6 @@ fn worker_loop(shared: Arc<SharedSession>) {
                 };
                 let sample_rate = dec.format().sample_rate;
                 let channels = dec.format().channels;
-                let ch = usize::from(channels);
 
                 // Pull blocks until we produce a non-empty post-prefix/in-segment block,
                 // reach EOF, hit an error, or get cancelled by a newer generation.
@@ -795,19 +923,30 @@ fn worker_loop(shared: Arc<SharedSession>) {
                     if !shared.is_current(my_gen) {
                         break DecodeStep::Cancelled;
                     }
-                    match dec.decode_next() {
-                        Ok(Some(block)) => {
+                    let decoded = if geometry.is_some() {
+                        dec.decode_packet_into(&mut samples)
+                    } else {
+                        dec.decode_next().map(|block| {
+                            block.map(|block| {
+                                samples = block.samples;
+                                (block.start, block.frames.get() as usize)
+                            })
+                        })
+                    };
+                    match decoded {
+                        Ok(Some((start, frames))) => {
                             if !shared.is_current(my_gen) {
                                 break DecodeStep::Cancelled;
                             }
-                            let Ok(b_start_fc) =
-                                block.start.to_frames(sample_rate, Rounding::Floor)
+                            let Ok(b_start_fc) = start.to_frames(sample_rate, Rounding::Floor)
                             else {
                                 break DecodeStep::Failed(EngineError::Overflow);
                             };
                             let mut b_start = b_start_fc.get();
-                            let b_frames = block.frames.get();
-                            let b_end = b_start + b_frames;
+                            let b_frames = frames as i64;
+                            let Some(b_end) = b_start.checked_add(b_frames) else {
+                                break DecodeStep::Failed(EngineError::Overflow);
+                            };
                             let mut trim_front: usize = 0;
 
                             // Independent B-class post-seek decoded-prefix discard
@@ -849,17 +988,13 @@ fn worker_loop(shared: Arc<SharedSession>) {
                                 continue;
                             }
 
-                            let sample_start = trim_front * ch;
-                            let sample_end = (trim_front + keep_frames) * ch;
-                            let trimmed_samples = block.samples[sample_start..sample_end].to_vec();
                             break DecodeStep::Block(StashedBlock {
                                 generation: my_gen,
-                                start_frame: b_start,
+                                start_frame: b_start_fc.get(),
                                 sample_rate,
                                 channels,
-                                samples: trimmed_samples,
-                                frame_offset: 0,
-                                total_frames: keep_frames,
+                                frame_offset: trim_front,
+                                total_frames: trim_front + keep_frames,
                             });
                         }
                         Ok(None) => {
@@ -896,46 +1031,13 @@ fn worker_loop(shared: Arc<SharedSession>) {
                         inner.discarded_stale_blocks =
                             inner.discarded_stale_blocks.saturating_add(1);
                     }
-                    DecodeStep::Block(mut stash) => {
-                        let is_active_play = matches!(
-                            inner.state,
-                            PlaybackState::Buffering | PlaybackState::Playing
-                        );
-                        if is_active_play && inner.free_pcm_frames() > 0 {
-                            let free = inner.free_pcm_frames();
-                            if let Some(slice) = stash.take_up_to(free)
-                                && let Err(err) = commit_queued_block(&mut inner, slice)
-                            {
-                                inner.last_error = Some(err.clone());
-                                if let Some(clock) = inner.clock.as_mut() {
-                                    clock.set_state(ClockState::Paused);
-                                }
-                                inner.transition_to(PlaybackState::Failed);
-                                inner.push_event(SessionEvent::Error {
-                                    generation: my_gen,
-                                    error: err,
-                                });
-                                shared.condvar.notify_all();
-                                continue;
-                            }
-                            if stash.remaining_frames() > 0 {
-                                stashed = Some(stash);
-                            } else if eof_reached {
-                                inner.decoder_eof = true;
-                            }
-                        } else {
-                            // Hold block without touching FakeClock while Paused/Interrupted
-                            // or while PCM buffer is full.
-                            stashed = Some(stash);
+                    DecodeStep::Block(stash) => {
+                        if let Some(writer) = &mut inner.transport {
+                            writer.staging(stash.remaining_frames());
                         }
+                        stashed = Some(stash);
                     }
-                    DecodeStep::Eof => {
-                        inner.decoder_eof = true;
-                        if inner.state == PlaybackState::Buffering && !inner.pcm_queue.is_empty() {
-                            inner.transition_to(PlaybackState::Playing);
-                        }
-                        inner.finish_if_drained();
-                    }
+                    DecodeStep::Eof => inner.mark_eof(),
                     DecodeStep::Failed(err) => {
                         inner.last_error = Some(err.clone());
                         if let Some(clock) = inner.clock.as_mut() {
