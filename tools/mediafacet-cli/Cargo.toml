@@ -1,0 +1,25 @@
+[package]
+name = "mediafacet-cli"
+description = "Command-line probe and headless simulation driver for MediaFacet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mediafacet"
+path = "src/main.rs"
+
+[features]
+default = []
+aac = ["mediafacet-engine/aac"]
+
+[dependencies]
+mediafacet-core = { path = "../../crates/mediafacet-core" }
+mediafacet-decode = { path = "../../crates/mediafacet-decode" }
+mediafacet-engine = { path = "../../crates/mediafacet-engine" }
+
+[lints]
+workspace = true

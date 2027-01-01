@@ -1,0 +1,20 @@
+[package]
+name = "mediafacet-engine"
+description = "Headless playback session, seeking and segment state machine for MediaFacet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+aac = ["mediafacet-decode/aac"]
+
+[dependencies]
+mediafacet-core = { path = "../mediafacet-core" }
+mediafacet-decode = { path = "../mediafacet-decode" }
+
+[lints]
+workspace = true
