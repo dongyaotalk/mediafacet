@@ -1,5 +1,8 @@
 [workspace]
-members = ["crates/mediafacet-core"]
+members = [
+    "crates/mediafacet-core",
+    "crates/mediafacet-decode",
+]
 resolver = "3"
 
 [workspace.package]

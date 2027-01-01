@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "generator": "scripts/make_signals.py",
+  "license": "MIT OR Apache-2.0",
+  "description": "Deterministic non-musical integer parabolic pulse/silence fixtures for MediaFacet M04.",
+  "signal": {
+    "sample_rate": 48000,
+    "channels": 2,
+    "bits_per_sample": 16,
+    "total_frames": 60000,
+    "bursts": [
+      {
+        "name": "burst-a",
+        "start_frame": 4800,
+        "length_frames": 1200,
+        "amplitude": 20000,
+        "left_periods": [
+          60,
+          32,
+          1
+        ],
+        "right_periods": [
+          40,
+          30,
+          -1
+        ]
+      },
+      {
+        "name": "burst-b",
+        "start_frame": 24000,
+        "length_frames": 1200,
+        "amplitude": 22000,
+        "left_periods": [
+          48,
+          30,
+          1
+        ],
+        "right_periods": [
+          48,
+          24,
+          -1
+        ]
+      },
+      {
+        "name": "burst-c",
+        "start_frame": 48000,
+        "length_frames": 1200,
+        "amplitude": 18000,
+        "left_periods": [
+          40,
+          24,
+          1
+        ],
+        "right_periods": [
+          60,
+          32,
+          1
+        ]
+      }
+    ],
+    "pcm_s16le_bytes": 240000,
+    "pcm_s16le_sha256": "04c3012e6ae76aba82fef7c6d943c66fe413d8fb6c4094f83a7daf4c54b7d580",
+    "wav_bytes": 240044,
+    "wav_sha256": "16b6efd31e22962df52ab5c6f55df220233f619a7863f20f3841c824f4a698f2"
+  },
+  "encoders": {
+    "ffmpeg": "ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers",
+    "lame": "LAME 64bits version 4.1 (https://lame.sourceforge.io)"
+  },
+  "fixtures": [
+    {
+      "filename": "pulse.flac",
+      "container": "flac",
+      "codec": "flac",
+      "profile": "lossless-16bit",
+      "mode": "lossless",
+      "conditional_feature": null,
+      "encoder": "ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers",
+      "arguments": [
+        "-nostdin",
+        "-y",
+        "-i",
+        "<input.wav>",
+        "-map_metadata",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-c:a",
+        "flac",
+        "-compression_level",
+        "5",
+        "<output.flac>"
+      ],
+      "source_frames": 60000,
+      "bytes": 20431,
+      "sha256": "c2626490ed888d107250704fd884d95e11ca62a8158a8df4519fa2a173fbb442",
+      "assertion_kind": "exact-lossless-pcm"
+    },
+    {
+      "filename": "pulse.mp3",
+      "container": "mp3",
+      "codec": "mp3",
+      "profile": "mpeg1-layer3-cbr",
+      "mode": "cbr",
+      "conditional_feature": null,
+      "encoder": "LAME 64bits version 4.1 (https://lame.sourceforge.io)",
+      "arguments": [
+        "--silent",
+        "--noreplaygain",
+        "--cbr",
+        "-b",
+        "128",
+        "<input.wav>",
+        "<output.mp3>"
+      ],
+      "source_frames": 60000,
+      "bytes": 21120,
+      "sha256": "99efb35e7a2b070e025160a7f0a02781c5fe049eb02b691d8e9798e768018448",
+      "mpeg_frame_count": 55,
+      "mpeg_audio_bitrates_kbps": [
+        128
+      ],
+      "assertion_kind": "lossy-energy-and-seek"
+    },
+    {
+      "filename": "pulse-vbr.mp3",
+      "container": "mp3",
+      "codec": "mp3",
+      "profile": "mpeg1-layer3-vbr",
+      "mode": "vbr",
+      "conditional_feature": null,
+      "encoder": "LAME 64bits version 4.1 (https://lame.sourceforge.io)",
+      "arguments": [
+        "--silent",
+        "--noreplaygain",
+        "-V",
+        "2",
+        "<input.wav>",
+        "<output-vbr.mp3>"
+      ],
+      "source_frames": 60000,
+      "bytes": 9984,
+      "sha256": "b88b9a6be09cb3f4e9825e43555d946b8ab12a2e70f49b4cee6d1118687f14eb",
+      "mpeg_frame_count": 55,
+      "mpeg_audio_bitrates_kbps": [
+        32,
+        192,
+        256,
+        320
+      ],
+      "assertion_kind": "lossy-energy-and-seek"
+    },
+    {
+      "filename": "pulse.m4a",
+      "container": "isomp4",
+      "codec": "aac-lc",
+      "profile": "aac-lc",
+      "mode": "lossy-conditional",
+      "conditional_feature": "aac",
+      "encoder": "ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers",
+      "arguments": [
+        "-nostdin",
+        "-y",
+        "-i",
+        "<input.wav>",
+        "-map_metadata",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-c:a",
+        "aac",
+        "-profile:a",
+        "aac_low",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        "<output.m4a>"
+      ],
+      "source_frames": 60000,
+      "bytes": 4800,
+      "sha256": "21c75a360a7ea754680d93c0438096410be8ff6ef979faaceba9db6de7bf391d",
+      "assertion_kind": "lossy-energy-and-seek"
+    }
+  ]
+}
