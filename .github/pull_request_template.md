@@ -2,7 +2,7 @@ Closes #<issue-number>
 
 ### Task ID
 
-<!-- Copy the exact task ID from the earlier claimed issue. / 与已认领的 Issue 保持一致。 -->
+<!-- Replace this whole line with the task slug. / 请将这一整行替换为已认领的任务 ID。 -->
 
 ### Change / 变更
 
@@ -20,4 +20,5 @@ Closes #<issue-number>
 
 - [ ] The earlier issue is open and claimed by the PR author. / 先建的任务仍开放，负责人正确。
 - [ ] All changed paths are listed in the issue. / 改动均在文件清单内。
+- [ ] I ran the relevant tests and documented any gaps. / 已运行相关测试并记录未测项。
 - [ ] I reviewed the diff for private files, credentials and media. / 已排查私有文件、凭据和媒体。

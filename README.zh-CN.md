@@ -6,9 +6,20 @@
 
 [![仓库检查](https://github.com/dongyaotalk/mediafacet/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/dongyaotalk/mediafacet/actions/workflows/check.yml)
 
-MediaFacet（映棱）计划用 Rust 构建可嵌入的音视频内核。第一步是解码本地音频，精确控制播放进度，再用原生 macOS 播放器验证这套内核。
+MediaFacet（映棱）旨在用 Rust 构建可嵌入音视频内核，先开发本地音频与 macOS 原生参考播放器。
 
-**当前处于规划阶段。** 仓库收录了设计目标、协作流程和 CI 配置。内核、SDK、命令行工具和播放器都还没有可供构建或安装的版本。
+**当前进度**　工作区已有一个无第三方依赖、禁止发布的 Rust 库 `mediafacet-core`。目前仅提供版本常量 `mediafacet_core::VERSION`。解码、播放、SDK、命令行工具和播放器尚未实现。视频是后续研究方向。
+
+## 构建和测试
+
+安装 rustup 后在仓库根目录运行以下命令。工作区固定使用 Rust 1.100.1（最低 Rust 版本相同）和 2024 edition。
+
+```sh
+cargo build --workspace --locked
+cargo test --locked -p mediafacet-core
+```
+
+完整检查还需要 Bash、Git、Ruby 和 Python 3.11 以上版本。运行 `bash scripts/check.sh`，详见[开发流程](WORKFLOW.md)。
 
 ## 为什么要共用一条时间轴？
 
@@ -26,7 +37,7 @@ MediaFacet（映棱）计划用 Rust 构建可嵌入的音视频内核。第一�
 | 映棱播放器 | 用 Swift、AppKit 和 macOS 原生音频输出实现本地队列、A–B 循环、LRC 歌词同步和点击定位。 |
 | 第二个应用示例 | 将段落关联到音频片段，验证页面重新排版后仍能定位到原来的片段。 |
 
-首个预览版计划以源码形式提供给开发者自行构建。视频留待后续探索。流媒体、DRM 和 Windows 播放器不在首版范围内。
+首个预览版计划以源码形式提供给开发者自行构建。流媒体、DRM 和 Windows 播放器不在首版范围内。
 
 ## macOS 兼容目标
 
@@ -36,10 +47,10 @@ MediaFacet（映棱）计划用 Rust 构建可嵌入的音视频内核。第一�
 
 ## 参与开发
 
-先用[任务模板](https://github.com/dongyaotalk/mediafacet/issues/new?template=work-item.yml)说明范围，再按[开发流程](WORKFLOW.md)提交变更。修改项目介绍时同步更新两份 README。[常规检查](.github/workflows/check.yml)在 Linux 上运行。[macOS 工具链检查](.github/workflows/macos.yml)单独运行，每天北京时间 11:17（03:17 UTC）定时触发，也可手动触发。普通 PR 和 `main` 推送都不会排队或等待 macOS 作业。
+先用[任务模板](https://github.com/dongyaotalk/mediafacet/issues/new?template=work-item.yml)说明范围，再按[开发流程](WORKFLOW.md)提交变更。修改项目介绍时同步更新两份 README。[常规检查](.github/workflows/check.yml)在 Linux 和 Windows 上运行。[macOS 工具链检查](.github/workflows/macos.yml)单独运行，每天北京时间 11:17（03:17 UTC）定时触发，也可手动触发。普通 PR 和 `main` 推送都不会排队或等待 macOS 作业。
 
 ## 许可证
 
 MediaFacet 的原创代码和文档采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可，使用者可任选其一（`MIT OR Apache-2.0`）。
 
-第三方材料沿用各自的许可证。项目参考 [TTPlayer 的固定版本](https://github.com/Sonic853/TTPlayer/tree/672790f47ef6803ca4298307530e37f1ca2ca88c)。当前仓库没有引入其实现或资源。
+第三方材料沿用各自的许可证。项目参考 [TTPlayer 的固定版本](https://github.com/Sonic853/TTPlayer/tree/672790f47ef6803ca4298307530e37f1ca2ca88c)。详见[来源记录及 MIT 声明](docs/harvest.md)。当前仓库没有引入其实现或资源。

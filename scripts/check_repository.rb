@@ -1,5 +1,6 @@
 # Run from the repository root in a clean checkout or after staging files.
 require "yaml"
+require "digest"
 
 files = IO.popen(%w[git ls-files -z], &:read).split("\0")
 abort "Cannot read the Git index" unless $?.success?
@@ -9,6 +10,19 @@ private_paths = files.select do |path|
     path.match?(/\AMediaFacet-(技术评估与开发方案|Codex开发提示词手册)-.*\.md\z/)
 end
 abort "Local files found in Git: #{private_paths.join(', ')}" unless private_paths.empty?
+
+abort "Ignore /TTPlayer/ at the root" unless system("git", "check-ignore", "-q", "TTPlayer/")
+notice = "LICENSES/TTPlayer-MIT.txt"
+ledger = "docs/harvest.md"
+sha = "85bde2cada4648bc75a05d6715aa6bb758923175cf1cde05c2ac4ded5cff856d"
+abort "Missing source records" unless [notice, ledger].all? { |path| files.include?(path) }
+abort "Unexpected MIT notice" unless Digest::SHA256.file(notice).hexdigest == sha
+record = File.read(ledger)
+[sha, "672790f47ef6803ca4298307530e37f1ca2ca88c", "Task ID", "Upstream commit and path",
+ "Symbol or lines", "dependencies and license", "A/B/C", "destination", "equivalence tests",
+ "Attribution and review"].each do |field|
+  abort "Missing harvest field: #{field}" unless record.include?(field)
+end
 
 readmes = %w[README.md README.zh-CN.md]
 (readmes + %w[WORKFLOW.md AGENTS.md]).each do |doc|
@@ -35,4 +49,4 @@ routine.fetch("jobs").each do |name, job|
   runners = [job["runs-on"], job.dig("strategy", "matrix")]
   abort "Move macOS job #{name} to macos.yml" if runners.to_s.match?(/macos-/i)
 end
-puts "Public files, documentation links and macOS triggers checked."
+puts "Public files, source records, documentation links and macOS triggers checked."

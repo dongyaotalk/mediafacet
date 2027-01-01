@@ -55,3 +55,7 @@ jobs:
             grep -Eq '^[[:space:]]*platform MACOS$' "$binary.build"
             grep -Eq '^[[:space:]]*minos 11\.0(\.0)?$' "$binary.build"
           done
+      - name: Run locked core tests on the runner architecture
+        run: |
+          rustup show active-toolchain
+          cargo test --locked -p mediafacet-core
