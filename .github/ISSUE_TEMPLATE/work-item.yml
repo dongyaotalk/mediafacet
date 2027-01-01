@@ -11,7 +11,7 @@ body:
     id: task
     attributes:
       label: Task ID
-      description: Use a stable lowercase slug. / 使用小写字母、数字和连字符。
+      description: Choose a unique lowercase slug among open claimed tasks. / 使用小写字母、数字和连字符，同期任务的标识不能重复。
       placeholder: workspace-baseline
     validations:
       required: true

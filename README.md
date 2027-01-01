@@ -6,9 +6,20 @@
 
 [![Repository checks](https://github.com/dongyaotalk/mediafacet/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/dongyaotalk/mediafacet/actions/workflows/check.yml)
 
-MediaFacet is a project to build an embeddable media engine in Rust. The first goal is to decode local audio and control playback on a precise timeline. A native macOS player will be the first application to use the engine.
+MediaFacet is a project to build an embeddable audio and video engine in Rust, starting with local audio playback and a native macOS reference player.
 
-**Status — planning.** This repository contains the design goals, contribution workflow and CI configuration. There is no engine, SDK, CLI or player to build or install yet.
+**Current status** — The workspace contains one dependency-free, non-publishable Rust library, `mediafacet-core`. Its only public API is `mediafacet_core::VERSION`. Decoding, playback, the SDK, CLI and player are still planned. Video is a later research topic.
+
+## Build and test
+
+Install rustup and run these commands at the repository root. The workspace pins Rust 1.100.1, also the minimum supported Rust version, and uses edition 2024.
+
+```sh
+cargo build --workspace --locked
+cargo test --locked -p mediafacet-core
+```
+
+For the complete checks, install Bash, Git, Ruby and Python 3.11+ and run `bash scripts/check.sh`. See the [workflow](WORKFLOW.md).
 
 ## Why share a timeline?
 
@@ -26,7 +37,7 @@ The plan is for one playback session to track the estimated position at the outp
 | MediaFacet Player | Use Swift, AppKit and native macOS audio output for a local queue, A–B loops and clickable, synchronized LRC lyrics. |
 | A second host | Link paragraphs to audio segments and test that changing the page layout preserves the link. |
 
-The first preview is intended for developers building from source. Video is a later research topic. Streaming, DRM and a Windows player are outside the first preview.
+The first preview is intended for developers building from source. Streaming, DRM and a Windows player are outside the first preview.
 
 ## macOS compatibility goal
 
@@ -36,10 +47,10 @@ Neither architecture has been tested with MediaFacet on Big Sur. Native playback
 
 ## Contributing
 
-Start with a [scoped task](https://github.com/dongyaotalk/mediafacet/issues/new?template=work-item.yml) and follow the [workflow](WORKFLOW.md). Keep both READMEs in sync. The [routine checks](.github/workflows/check.yml) run on Linux. The separate [macOS toolchain check](.github/workflows/macos.yml) runs daily at 03:17 UTC or on manual dispatch. Ordinary pull requests and pushes to `main` do not queue or wait for it.
+Start with a [scoped task](https://github.com/dongyaotalk/mediafacet/issues/new?template=work-item.yml) and follow the [workflow](WORKFLOW.md). Keep both READMEs in sync. The [routine checks](.github/workflows/check.yml) run on Linux and Windows. The separate [macOS toolchain check](.github/workflows/macos.yml) runs daily at 03:17 UTC or on manual dispatch. Ordinary pull requests and pushes to `main` do not queue or wait for it.
 
 ## License
 
 MediaFacet's original code and documentation are dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option (`MIT OR Apache-2.0`).
 
-Third-party material retains its own license. [TTPlayer](https://github.com/Sonic853/TTPlayer/tree/672790f47ef6803ca4298307530e37f1ca2ca88c) is a source reference. This repository includes no TTPlayer implementation or assets.
+Third-party material retains its own license. [TTPlayer](https://github.com/Sonic853/TTPlayer/tree/672790f47ef6803ca4298307530e37f1ca2ca88c) is a source reference. See the [review log and MIT notice](docs/harvest.md). No implementation or assets have been imported.

@@ -2,6 +2,7 @@ name: Repository checks
 
 'on':
   pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -10,17 +11,53 @@ permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.ref }}
+  group: checks-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   repository:
     name: Linux repository checks
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check public files, documentation and macOS triggers
-        run: ruby scripts/check_repository.rb
+      - name: Check repository, PR fixtures and locked Rust workspace
+        run: bash scripts/check.sh
+
+  windows:
+    name: Windows core tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - run: cargo test --locked -p mediafacet-core
+
+  contract:
+    name: pr-contract
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      # Only the initial, in-repository bootstrap lacks a checker on the base.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: >-
+            ${{ github.event.pull_request.base.sha == '7fea992c141f0f906ad76d70640d717c35565c14' &&
+                github.event.pull_request.head.repo.full_name == github.repository &&
+                github.event.pull_request.head.sha || github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Verify task, author, branch and changed paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -I scripts/check_pr.py --pr "$PR" --repo "$GITHUB_REPOSITORY" --head "$HEAD_SHA"

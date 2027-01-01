@@ -1,53 +1,57 @@
 # Contributing to MediaFacet · 参与映棱开发
 
-[English README](README.md) · [简体中文 README](README.zh-CN.md)
+[English README](README.md) · [简体中文 README](README.zh-CN.md) · [Source review](docs/harvest.md)
 
-## From task to pull request
+## One task per change
 
-1. Search open issues and PRs for overlapping work. Use the [task form](.github/ISSUE_TEMPLATE/work-item.yml) to describe the problem, evidence and acceptance criteria. Record the task ID, owner's GitHub login, branch and exact files. Include both paths for a rename. Have a maintainer confirm the scope and apply `claimed` before starting.
-2. Start the named branch from an up-to-date `main`. Keep one task per PR. Agree on any change in scope and update the issue before editing additional files.
-3. Run focused tests and update both READMEs when the public status changes. Stage files by name. Run `git diff --cached --check` and `ruby scripts/check_repository.rb` from the root. The latter uses Ruby's standard library and checks the indexed paths, links in the top-level guides and macOS triggers.
-4. Use the [PR template](.github/pull_request_template.md). Begin with a standalone closing line such as `Closes #42` for the earlier open task. Use the same task ID. Report the exact revision, test results, source attribution and anything untested.
-5. Check the author, branch, issue, file list and required checks before an authorized merge. Confirm the issue closed and review the resulting `main` checks. The task review is manual at this stage. Publication and releases need separate approval.
+1. Search for an existing issue or PR before editing code, documentation or CI. Open a [task](https://github.com/dongyaotalk/mediafacet/issues/new?template=work-item.yml) with the problem, evidence and testable acceptance criteria. A maintainer checks ownership and overlap, then adds `claimed`. Keep it open until merge.
+2. Use the exact [form headings](.github/ISSUE_TEMPLATE/work-item.yml). Give a unique lowercase hyphenated **Task ID**, the PR author's **Owner** login with `@`, and the exact source **Branch**. Under **Allowed write files**, put one repository-relative path per line, without bullets, globs or directories. Include old and new names for renames. Revise the task before expanding scope.
+3. Check `git status --short --branch`, fetch the latest upstream `main`, then create the declared branch from it. Preserve work in progress. Push only the topic branch. Test substantive changes, including error cases. Stage by exact name and review `git diff --cached` and `git diff --cached --check`.
+4. Open a PR to `main` using the [PR template](.github/pull_request_template.md). Replace the first line and task ID. For example, if task 42 was claimed with ID `time-base`, start with
 
-## Which checks run?
+```text
+Closes #42
 
-| Event | What runs | When to wait |
-| --- | --- | --- |
-| Pull request or push to `main` | [Linux repository checks](.github/workflows/check.yml) | Review the routine results. No macOS job is requested, even for workflow edits. |
-| Daily at 03:17 UTC (11:17 Beijing) | [macOS toolchain](.github/workflows/macos.yml) on the default branch | Investigate failures separately. Leave unrelated PRs unblocked. |
-| Manual dispatch | macOS toolchain on a selected branch or tag | Check the exact revision for Apple-specific work or a release candidate. |
+### Task ID
 
-For branch protection, select **Linux repository checks** once it has run. Keep the scheduled and manual macOS job out of required status checks. When the Rust workspace lands, add Linux and Windows core tests to routine CI. Keep macOS in its own workflow.
+time-base
 
-### Checking a specific revision
+### Change / 变更
+```
 
-For changes to Apple APIs, the toolchain, default dependencies or features, FFI, packaging or the macOS workflow, verify both architectures for that change. Use a manual run when remote evidence is needed. For a release candidate, verify the frozen commit separately. There is no need to wait for the daily run.
+5. Check the native closing link to exactly one earlier issue in this repository. An issue opened later requires a new PR. Run `python3 scripts/check_pr.py --pr 17` from a trusted checkout of the pushed head, replacing 17 with the **PR** number. For an existing trusted base checkout, pass the full reviewed SHA with `--head` and the repository with `--repo`. This uses authenticated GitHub CLI. It checks the owner, slug, branch, SHA and all paginated file paths. After an issue edit, edit the PR description to refresh CI and run the check again before merge.
+6. Verify the actual jobs for that head and resolve review comments. Only merge when authorized. Use squash merge without bypasses, confirm the issue closed, fast-forward local `main` and review the push checks. Delete only the merged topic. If `git branch -d` refuses after a squash, keep the local branch. Never force-delete it. Tags, releases and package publication need separate authorization.
 
-After the workflow is on the default branch, choose **Actions → macOS toolchain → Run workflow**. Select a trusted branch or tag and enter its full commit SHA as `expected_sha`. For a pushed branch in this repository, the equivalent GitHub CLI command is
+## Local checks and CI
+
+With Git, rustup, Python 3.11+ and Ruby installed, run `bash scripts/check.sh` from a clean checkout or after staging new files. It checks the Git index and source records, runs offline contract tests, then formats in check mode, lints, tests and builds the locked workspace. Use `python3 scripts/check_pr.py --fixtures` for offline cases. Check workflow edits with `actionlint .github/workflows/*.yml`.
+
+| Event | Expected evidence |
+| --- | --- |
+| PR to main | [Linux repository checks, Windows core tests and pr-contract](.github/workflows/check.yml) |
+| Push to main or manual routine run | Linux repository checks and Windows core tests |
+| Daily at 03:17 UTC (11:17 Beijing) or manual dispatch | [macOS toolchain](.github/workflows/macos.yml) on the default or selected ref |
+
+The PR job uses read-only permissions and the checker from the base commit. The initial in-repository PR introducing the checker uses its own revision because the bootstrap base lacks the script. Review workflow changes manually. Never expose credentials to proposed code.
+
+Keep macOS out of global required checks. PRs and pushes never queue or wait for the daily run, including workflow edits. Investigate scheduled failures separately. For changes to the toolchain, dependencies, default features, Apple APIs, FFI, packaging or macOS workflow, review both architectures separately. If remote evidence is needed, select a trusted branch in **Actions → macOS toolchain → Run workflow** and supply its full `expected_sha`. For a pushed branch in this repository, use
 
 ```sh
 gh workflow run macos.yml --ref "$(git branch --show-current)" -f expected_sha="$(git rev-parse HEAD)"
 ```
 
-Record the run URL, event, commit SHA and conclusion. The job fails if the selected ref has moved. A skipped, missing or stale run provides no evidence for the change.
+Record the event, run URL, SHA and conclusion. Missing, skipped or stale jobs provide no evidence. Verify release candidates independently on the frozen commit. The macOS job checks minimal C binaries for both targets and runs locked Rust tests on the runner architecture.
 
-The current check links two minimal C programs targeting macOS 11.0, then inspects the architecture and minimum OS of each Mach-O file. Engine builds, audio output and native Big Sur tests on both architectures remain future work.
+## Compatibility and provenance
 
-## Sources and fixtures
+Keep macOS 11.0 as the deployment and support goal on Intel (`x86_64`) and Apple Silicon (`arm64`) for pure Rust, native code, the SDK, CLI, player, basic audio and future basic video. Check default feature trees, transitive dependencies, imports and final Mach-O minimum OS on both architectures. Distinguish the Rust MSRV, build host, SDK and deployment target. Optional capabilities must declare OS and hardware requirements and load separately. Test fallback or unavailability on older systems without raising the baseline. Record native execution, cross-linking, device output and untested cases separately.
 
-Contributions to MediaFacet's original code and documentation are offered under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at the recipient's option. Identify any third-party material and its license in the task and PR.
-
-Keep the independent [TTPlayer checkout](https://github.com/Sonic853/TTPlayer/tree/672790f47ef6803ca4298307530e37f1ca2ca88c) outside the index, build and CI. For any proposed reuse, record the upstream commit, path, symbol, license, adaptation, destination and tests. Preserve the full notice for verified MIT code. Use public behavior only for independent implementations where provenance is uncertain. Exclude unlicensed code, binaries, media and artwork.
-
-Use generated non-musical signals and original text for tests. Keep private notes, personal paths, credentials and recordings out of commits, logs and issue reports.
+Original contributions use [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at the recipient's option. Follow the [source review log](docs/harvest.md). Keep TTPlayer read-only, outside Git and CI. Classify each path and symbol as A (verified MIT adaptation with complete notice and equivalent tests), B (independent implementation of observed behavior) or C (excluded). Exclude unverified reconstructed code, third-party SDKs, original assets and private data. Use generated non-musical signals and original text.
 
 ## 中文速查
 
-先用任务模板说明问题、证据、验收条件、负责人、分支和逐行列出的文件清单。维护者确认并标记 `claimed` 后，从最新 `main` 创建任务分支。变更范围扩大前先更新 Issue。按文件暂存，执行针对性测试、`git diff --cached --check` 和 `ruby scripts/check_repository.rb`。PR 首行单独写 `Closes #编号`，沿用任务 ID，注明来源、测试结果和未测项。当前由人工核对任务范围。
+先建同仓 Issue，经维护者确认并标记 `claimed` 后，从最新主线创建任务分支。使用唯一任务 ID、负责人账号和精确路径清单。改名前后路径都要列明。主体变更必须测试，按文件暂存，执行 `bash scripts/check.sh`。按模板开 PR，第一行写 `Closes #编号`。用 `python3 scripts/check_pr.py --pr PR编号` 核对当前提交。Issue 变更后编辑 PR 说明重新触发检查。
 
-普通 PR 和 `main` 推送只跑 Linux 仓库检查，修改工作流也不会自动触发 macOS。分支保护中仅要求常规检查。macOS 每天北京时间 11:17 在默认分支运行，也可按上方命令手动触发。涉及 Apple 接口、默认依赖、工具链、FFI、打包或 macOS 工作流时，单独核验该提交的双架构结果。候选发布须另验冻结提交。核对运行链接、事件、SHA 和结论，不能用跳过、旧提交或定时任务代替本次专项验证。
+PR 核对 Linux、Windows 和 pr-contract。经授权 squash 合并后确认 Issue 已关闭，再核对主线的 Linux 和 Windows。不得强删本地分支或擅自发布。macOS 只在北京时间每天 11:17 或手动触发，普通 PR 和推送不等待。工具链、默认依赖、FFI 和 Apple 专项另验双架构，候选发布另验冻结提交。
 
-目前 macOS 作业只链接和检查两个最小程序。后续需分别验证 Rust 内核、真实音频输出和两种架构的 Big Sur 真机运行。参考源码按路径核验来源与许可，保留完整归属。测试只用自制非音乐信号与原创文本。
-
-贡献的原创代码和文档采用 `MIT OR Apache-2.0` 双许可，使用者可任选其一。请在任务和 PR 中单列第三方材料及其许可证。
+基础功能以 macOS 11.0 双架构为目标，不能由间接依赖抬高系统要求。高级功能独立声明硬件和系统门槛，须验证低系统降级。交叉链接、原生执行、实际播放分开记录。原创贡献采用 `MIT OR Apache-2.0`，TTPlayer 只读参考，逐项登记来源、分类与许可。
