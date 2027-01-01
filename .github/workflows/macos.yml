@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 10
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      CARGO_BUILD_JOBS: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,28 +36,22 @@ jobs:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           echo "Event $GITHUB_EVENT_NAME, ref $GITHUB_REF, commit $GITHUB_SHA"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$EXPECTED_SHA" != "$GITHUB_SHA" ]]; then
-            echo "::error::The selected ref does not match the expected commit."
-            exit 1
-          fi
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Link and inspect minimal binaries for both architectures
-        shell: bash
-        run: |
-          sw_vers
-          uname -m
-          xcodebuild -version
-          xcrun --sdk macosx --show-sdk-version
-          for arch in x86_64 arm64; do
-            binary="$RUNNER_TEMP/probe-$arch"
-            xcrun --sdk macosx clang -arch "$arch" -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
-              -x c -o "$binary" - <<< 'int main(void) { return 0; }'
-            test "$(xcrun lipo -archs "$binary")" = "$arch"
-            xcrun vtool -show-build "$binary" | tee "$binary.build"
-            grep -Eq '^[[:space:]]*platform MACOS$' "$binary.build"
-            grep -Eq '^[[:space:]]*minos 11\.0(\.0)?$' "$binary.build"
-          done
-      - name: Run locked core tests on the runner architecture
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$EXPECTED_SHA" = "$GITHUB_SHA"
+            # Confirm the selected branch or peeled tag is still at the requested commit.
+            refs=$(git ls-remote --exit-code origin "$GITHUB_REF" "$GITHUB_REF^{}")
+            current=$(awk -v ref="$GITHUB_REF" '$2 == ref { tip=$1 } $2 == ref "^{}" { peeled=$1 }
+              END { print (peeled ? peeled : tip) }' <<< "$refs")
+            test "$current" = "$EXPECTED_SHA"
+          fi
+      - name: Install both Darwin targets for the pinned Rust toolchain
         run: |
           rustup show active-toolchain
-          cargo test --locked -p mediafacet-core
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - name: Check rejection cases and transitive dependencies
+        run: bash scripts/macos_probe.sh --self-test
+      - name: Link and audit both targets, then run native tests and offline audio
+        run: bash scripts/macos_probe.sh
+      - name: Run locked core tests including doctests
+        run: cargo test --locked -p mediafacet-core
