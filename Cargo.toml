@@ -3,6 +3,7 @@ members = [
     "crates/mediafacet-core",
     "crates/mediafacet-decode",
     "crates/mediafacet-engine",
+    "crates/mediafacet-ffi",
     "tools/mediafacet-cli",
 ]
 resolver = "3"

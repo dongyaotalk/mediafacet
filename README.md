@@ -8,7 +8,7 @@
 
 MediaFacet is a project to build an embeddable audio and video engine in Rust, starting with local audio playback and a native macOS reference player.
 
-**Current status** — The workspace contains one dependency-free, non-publishable Rust library, `mediafacet-core`. Its only public API is `mediafacet_core::VERSION`. Decoding, playback, the SDK, CLI and player are still planned. Video is a later research topic.
+**Current status** — M07 includes an integer timeline, local audio decoding, headless sessions, a real-time PCM path, a CLI and an [internal C ABI v1](docs/ffi.md). Hosts can pull samples and report presentation. Device playback, graphical players and SDK distribution are still planned.
 
 ## Build and test
 
@@ -16,16 +16,20 @@ Install rustup and run these commands at the repository root. The workspace pins
 
 ```sh
 cargo build --workspace --locked
-cargo test --locked -p mediafacet-core
+cargo test --workspace --locked
+cargo run --locked -p mediafacet-cli --bin mediafacet -- probe --self-test
+cargo run --locked -p mediafacet-cli --bin mediafacet -- simulate --self-test
 ```
 
 For the complete checks, install Bash, Git, Ruby and Python 3.11+ and run `bash scripts/check.sh`. See the [workflow](WORKFLOW.md).
+
+On macOS or Linux, run `bash scripts/test_ffi.sh` separately to build and run the standalone C example and test host. See the [embedding guide](docs/ffi.md) for compilers and targets.
 
 ## Why share a timeline?
 
 Click a line in a song to replay it, or select a paragraph to hear it read aloud. Both actions need a way to find a segment, cancel an earlier seek and highlight the text that matches what you hear. A decoder can already be several buffers ahead of the listener.
 
-The plan is for one playback session to track the estimated position at the output device. Each host decides how to display it. A paragraph can then keep its place in the recording even when a change in font size moves it to another page.
+A playback session tracks the presented position using host feedback. Each host decides how to display it. A paragraph can then keep its place in the recording even when a change in font size moves it to another page.
 
 ## Development plan
 
@@ -53,4 +57,4 @@ Start with a [scoped task](https://github.com/dongyaotalk/mediafacet/issues/new?
 
 MediaFacet's original code and documentation are dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option (`MIT OR Apache-2.0`).
 
-Third-party material retains its own license. [TTPlayer](https://github.com/Sonic853/TTPlayer/tree/672790f47ef6803ca4298307530e37f1ca2ca88c) is a source reference. See the [review log and MIT notice](docs/harvest.md). No implementation or assets have been imported.
+Third-party material retains its own license. [TTPlayer](https://github.com/Sonic853/TTPlayer/tree/672790f47ef6803ca4298307530e37f1ca2ca88c) is a source reference. See the [review log and MIT notice](docs/harvest.md). M03–M05 adapted a small amount of verified MIT code. M07 implements the interface independently. No upstream media assets are included.
