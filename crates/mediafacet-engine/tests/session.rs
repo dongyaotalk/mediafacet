@@ -252,16 +252,15 @@ fn rapid_ten_seeks_cancel_old_worker_commit_zero_stale_pcm_and_align_pulse() {
         .unwrap();
     assert_eq!(session.wait_settled().state, PlaybackState::Ready);
 
-    // Start playing and consume one block, then arm the barrier so the next decode
-    // blocks inside the worker on the old generation.
+    // Fill the buffer before arming the barrier. Otherwise advance_frames could
+    // wait for a read that the test itself has blocked.
     session.play().unwrap();
-    let _ = session.wait_settled();
-    let initial_gen = session.snapshot().generation;
-    let _ = session.advance_frames(1_024).unwrap();
-
-    // Arm barrier and drain buffered frames until the worker hits read() and blocks.
+    let target = limits.target_buffer_frames(SAMPLE_RATE, CHANNELS as u8);
+    let filled = session.wait_for_buffered_frames(target);
+    assert!(filled.queued_frames >= target);
+    let initial_gen = filled.generation;
     gate.arm();
-    let _ = session.advance_frames(4_096).unwrap();
+    let _ = session.advance_frames(filled.queued_frames).unwrap();
     gate.wait_until_blocked();
 
     // Clear prior events before issuing 10 rapid seeks while the old worker is pinned.
@@ -712,6 +711,47 @@ fn natural_eof_drains_all_queued_and_submitted_pcm_before_entering_ended() {
 }
 
 #[test]
+fn unknown_duration_finishes_when_decoder_eof_follows_the_final_block() {
+    let mut flac = std::fs::read(decode_fixture_path("pulse.flac")).unwrap();
+    // Zero the 36-bit STREAMINFO total sample count (unknown), preserving
+    // the sample format and the checksum of the original synthetic signal.
+    flac[21] &= 0xf0;
+    flac[22..26].fill(0);
+    let limits = SessionLimits {
+        target_buffer_ms: 125,
+        ..SessionLimits::default()
+    };
+    let session = Session::new(limits, NullSink::new()).unwrap();
+    session
+        .open(MediaInput::from_bytes(flac), SourceHint::new())
+        .unwrap();
+    let ready = session.wait_settled();
+    assert_eq!(ready.selected_track.unwrap().track.duration, None);
+    session.play().unwrap();
+    // The final block fills the queue exactly. Only after it is submitted
+    // can the worker read again and discover EOF.
+    for _ in 0..10 {
+        assert_eq!(session.wait_for_buffered_frames(6_000).queued_frames, 6_000);
+        assert_eq!(session.advance_frames(6_000).unwrap(), 6_000);
+    }
+    let ended = session.wait_for_buffered_frames(1);
+    assert_eq!(ended.state, PlaybackState::Ended);
+    assert_eq!(
+        ended.position(),
+        Some(at_frame(TOTAL_FRAMES as i64, SAMPLE_RATE))
+    );
+    assert_eq!(
+        session
+            .poll_events()
+            .iter()
+            .filter(|event| matches!(event, SessionEvent::EndOfStream { .. }))
+            .count(),
+        1
+    );
+    session.close().unwrap();
+}
+
+#[test]
 fn stale_generation_and_wrong_track_callbacks_are_rejected_without_corrupting_state() {
     let reference = generate_pulse_pcm_i16();
     let wav = build_wav_s16le(SAMPLE_RATE, CHANNELS as u16, &reference);
@@ -1112,6 +1152,73 @@ fn bounded_event_queue_coalesces_progress_and_never_drops_terminal_events() {
 }
 
 #[test]
+fn pending_open_retains_its_failure_events_even_under_backpressure() {
+    let limits = SessionLimits {
+        max_event_queue: 4,
+        ..SessionLimits::default()
+    };
+    let session = Session::new(limits, NullSink::new()).unwrap();
+    let gate = ReadGate::default();
+    let reader = BarrierReader {
+        inner: Cursor::new(vec![0; 128]),
+        gate: gate.clone(),
+    };
+    gate.arm();
+    let request = session
+        .open(MediaInput::from_reader(reader), SourceHint::new())
+        .unwrap();
+    gate.wait_until_blocked();
+    // Opening, Error, Failed and CommandFinished need all four slots.
+    let volume = session.set_volume(0.25);
+    gate.release();
+    let failed = session.wait_settled();
+    assert_eq!(volume, Err(EngineError::EventQueueFull { capacity: 4 }));
+    assert_eq!(failed.volume, 1.0);
+    assert_eq!(failed.state, PlaybackState::Failed);
+    let events = session.poll_events();
+    assert_eq!(events.len(), 4);
+    assert_eq!(
+        events.last(),
+        Some(&SessionEvent::CommandFinished {
+            request_id: request,
+            kind: CommandKind::Open,
+            outcome: CommandOutcome::Failed(failed.last_error.unwrap()),
+        })
+    );
+    session.close().unwrap();
+}
+
+#[test]
+fn full_queue_rejects_close_before_mutating_the_session() {
+    let limits = SessionLimits {
+        max_event_queue: 4,
+        ..SessionLimits::default()
+    };
+    let session = Session::new(limits, NullSink::new()).unwrap();
+    session
+        .open_path(decode_fixture_path("pulse.flac"))
+        .unwrap();
+    let ready = session.wait_settled();
+    assert_eq!(ready.state, PlaybackState::Ready);
+    assert_eq!(
+        session.close(),
+        Err(EngineError::EventQueueFull { capacity: 4 })
+    );
+    assert_eq!(session.snapshot(), ready);
+    assert_eq!(session.poll_events_up_to(1).len(), 1);
+    let close = session.close().unwrap();
+    assert!(!session.snapshot().worker_alive);
+    assert_eq!(
+        session.poll_events().last(),
+        Some(&SessionEvent::CommandFinished {
+            request_id: close,
+            kind: CommandKind::Close,
+            outcome: CommandOutcome::Completed,
+        })
+    );
+}
+
+#[test]
 fn bounded_pcm_buffer_enforces_hard_ceilings_and_lossless_backpressure() {
     // Reject limits above hard M05 ceilings (500 ms / 4 MiB / 256 events).
     assert_eq!(
@@ -1152,7 +1259,7 @@ fn bounded_pcm_buffer_enforces_hard_ceilings_and_lossless_backpressure() {
     let reference = generate_pulse_pcm_i16();
     let wav = build_wav_s16le(SAMPLE_RATE, CHANNELS as u16, &reference);
     let limits = SessionLimits {
-        target_buffer_ms: 20,
+        target_buffer_ms: 30,
         max_buffer_ms: 40,
         max_buffer_bytes: 8_192,
         ..SessionLimits::default()
@@ -1170,7 +1277,7 @@ fn bounded_pcm_buffer_enforces_hard_ceilings_and_lossless_backpressure() {
     session.play().unwrap();
     let _ = session.wait_settled();
     let filled = session.wait_for_buffered_frames(1_024);
-    assert!(filled.queued_frames <= 1_024);
+    assert_eq!(filled.queued_frames, 1_024);
     assert!(filled.queued_bytes <= 8_192);
 
     drain_to_end(&session, 256);
@@ -1205,11 +1312,13 @@ fn recoverable_sink_disconnect_preserves_buffered_pcm_and_resumes_losslessly() {
         .unwrap();
     assert_eq!(session.wait_settled().state, PlaybackState::Ready);
     session.play().unwrap();
-    let _ = session.wait_settled();
-    let active_gen = session.snapshot().generation;
-
-    // Render first 1_024 frames, then disconnect the sink.
+    // Playing only guarantees that the first block is ready. Make sure the
+    // disconnected write has PCM to submit even if the worker is descheduled.
+    let buffered = session.wait_for_buffered_frames(total_frames);
+    assert_eq!(buffered.queued_frames, 9_600); // Default 200 ms at 48 kHz.
+    let active_gen = buffered.generation;
     assert_eq!(session.advance_frames(1_024).unwrap(), 1_024);
+    let before = session.snapshot();
     sink.set_connected(false);
 
     // Next submission detects disconnect without losing queued frames.
@@ -1221,6 +1330,9 @@ fn recoverable_sink_disconnect_preserves_buffered_pcm_and_resumes_losslessly() {
     assert_eq!(interrupted.state, PlaybackState::Interrupted);
     assert_eq!(interrupted.clock.unwrap().state, ClockState::Underrun);
     assert!(!interrupted.sink_connected);
+    assert!(interrupted.queued_frames >= before.queued_frames);
+    assert_eq!(interrupted.position(), before.position());
+    assert_eq!(sink.frames_for_generation(active_gen), 1_024);
 
     // Recovery fails while sink remains disconnected.
     assert_eq!(session.recover_sink(), Err(EngineError::SinkDisconnected));

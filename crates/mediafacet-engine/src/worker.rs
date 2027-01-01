@@ -213,26 +213,89 @@ impl SessionInner {
         let Some(fmt) = self.format else {
             return 0;
         };
-        let max_frames = self.limits.max_buffer_frames(fmt.sample_rate, fmt.channels);
-        let bytes_per_frame = usize::from(fmt.channels) * std::mem::size_of::<f32>();
-        let by_frames = max_frames.saturating_sub(self.queued_frames);
-        let by_bytes = self
-            .limits
-            .max_buffer_bytes
-            .saturating_sub(self.queued_bytes)
-            / bytes_per_frame;
-        by_frames.min(by_bytes)
+        self.limits
+            .target_buffer_frames(fmt.sample_rate, fmt.channels)
+            .saturating_sub(self.queued_frames)
     }
 
-    pub(crate) fn push_event_best_effort(&mut self, event: SessionEvent) {
-        let _ = self.events.push(event);
+    /// EOF and final presentation can arrive in either order. An empty
+    /// generation (seek to end) has no presentation callback to wait for.
+    pub(crate) fn finish_if_drained(&mut self) {
+        if !self.decoder_eof
+            || !self.pcm_queue.is_empty()
+            || !matches!(
+                self.state,
+                PlaybackState::Buffering | PlaybackState::Playing
+            )
+        {
+            return;
+        }
+        let Some(clock) = self.clock.as_mut() else {
+            return;
+        };
+        let snap = clock.snapshot();
+        if snap.submitted != snap.decoded || snap.position() != snap.decoded {
+            return;
+        }
+        clock.set_state(ClockState::Paused);
+        self.transition_to(PlaybackState::Ended);
+        self.push_event(SessionEvent::EndOfStream {
+            generation: self.generation,
+            position: snap.position(),
+        });
+    }
+
+    pub(crate) fn resume_state(&self) -> PlaybackState {
+        if self.queued_frames > 0 || self.decoder_eof {
+            PlaybackState::Playing
+        } else {
+            PlaybackState::Buffering
+        }
+    }
+
+    /// Check under the session lock, before accepting a command. Leave room for
+    /// every event the worker can still produce without another control call.
+    pub(crate) fn require_events(
+        &self,
+        next: PlaybackState,
+        immediate: usize,
+    ) -> Result<(), EngineError> {
+        if self.stopping {
+            return Err(EngineError::InvalidState {
+                state: self.state,
+                operation: "command during worker shutdown",
+            });
+        }
+        let asynchronous = match next {
+            // Error, Failed, CommandFinished.
+            PlaybackState::Opening => 3,
+            // Buffering, CommandFinished, Playing, then EOF or error + state.
+            PlaybackState::Seeking => 5,
+            PlaybackState::Buffering => 3,
+            // An in-flight decode may still fail after pause or disconnect.
+            PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Interrupted => 2,
+            _ => 0,
+        };
+        let needed = immediate + usize::from(self.state != next) + asynchronous;
+        if !self.events.can_accept_terminal(needed) {
+            return Err(EngineError::EventQueueFull {
+                capacity: self.events.capacity(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_event(&mut self, event: SessionEvent) {
+        self.events
+            .push(event)
+            .expect("event capacity reserved under the session lock");
     }
 
     pub(crate) fn transition_to(&mut self, next: PlaybackState) {
         let prev = self.state;
         if prev != next {
             self.state = next;
-            self.push_event_best_effort(SessionEvent::StateChanged {
+            self.push_event(SessionEvent::StateChanged {
                 generation: self.generation,
                 from: prev,
                 to: next,
@@ -242,7 +305,7 @@ impl SessionInner {
 
     pub(crate) fn cancel_in_flight(&mut self) {
         if let Some(req) = self.in_flight.take() {
-            self.push_event_best_effort(SessionEvent::CommandFinished {
+            self.push_event(SessionEvent::CommandFinished {
                 request_id: req.request_id,
                 kind: req.kind,
                 outcome: CommandOutcome::Cancelled,
@@ -419,33 +482,6 @@ fn commit_queued_block(inner: &mut SessionInner, block: QueuedBlock) -> Result<(
     Ok(())
 }
 
-fn finish_empty_eof_if_applicable(inner: &mut SessionInner) {
-    if !inner.decoder_eof || !inner.pcm_queue.is_empty() {
-        return;
-    }
-    let Some(clock) = inner.clock.as_mut() else {
-        return;
-    };
-    let snap = clock.snapshot();
-    // Only finish immediately when 0 frames were decoded for this generation
-    // (e.g., seeked straight to EOF or segment end); otherwise wait for sink drain.
-    if snap.decoded == snap.anchor
-        && snap.submitted == snap.anchor
-        && matches!(
-            inner.state,
-            PlaybackState::Buffering | PlaybackState::Playing
-        )
-    {
-        clock.set_state(ClockState::Paused);
-        let pos = snap.position();
-        inner.transition_to(PlaybackState::Ended);
-        inner.push_event_best_effort(SessionEvent::EndOfStream {
-            generation: inner.generation,
-            position: pos,
-        });
-    }
-}
-
 fn worker_loop(shared: Arc<SharedSession>) {
     let mut decoder: Option<BoundedDecoder> = None;
     let mut active_job_gen: Option<Generation> = None;
@@ -504,7 +540,7 @@ fn worker_loop(shared: Arc<SharedSession>) {
                                 }
                                 inner.transition_to(PlaybackState::Failed);
                                 let cur_gen = inner.generation;
-                                inner.push_event_best_effort(SessionEvent::Error {
+                                inner.push_event(SessionEvent::Error {
                                     generation: cur_gen,
                                     error: err,
                                 });
@@ -517,7 +553,7 @@ fn worker_loop(shared: Arc<SharedSession>) {
                     if stashed.is_none() && decoder.is_some() && !inner.decoder_eof {
                         if eof_reached {
                             inner.decoder_eof = true;
-                            finish_empty_eof_if_applicable(&mut inner);
+                            inner.finish_if_drained();
                             shared.condvar.notify_all();
                             continue;
                         }
@@ -599,7 +635,7 @@ fn worker_loop(shared: Arc<SharedSession>) {
                         inner.last_error = None;
                         inner.transition_to(PlaybackState::Ready);
                         if let Some(req) = completed_req {
-                            inner.push_event_best_effort(SessionEvent::CommandFinished {
+                            inner.push_event(SessionEvent::CommandFinished {
                                 request_id: req.request_id,
                                 kind: req.kind,
                                 outcome: CommandOutcome::Completed,
@@ -614,13 +650,13 @@ fn worker_loop(shared: Arc<SharedSession>) {
                         inner.clock = None;
                         inner.clear_pcm_queue();
                         inner.last_error = Some(err.clone());
-                        inner.push_event_best_effort(SessionEvent::Error {
+                        inner.push_event(SessionEvent::Error {
                             generation,
                             error: err.clone(),
                         });
                         inner.transition_to(PlaybackState::Failed);
                         if let Some(req) = completed_req {
-                            inner.push_event_best_effort(SessionEvent::CommandFinished {
+                            inner.push_event(SessionEvent::CommandFinished {
                                 request_id: req.request_id,
                                 kind: req.kind,
                                 outcome: CommandOutcome::Failed(err),
@@ -712,7 +748,7 @@ fn worker_loop(shared: Arc<SharedSession>) {
                         }
 
                         if let Some(req) = completed_req {
-                            inner.push_event_best_effort(SessionEvent::CommandFinished {
+                            inner.push_event(SessionEvent::CommandFinished {
                                 request_id: req.request_id,
                                 kind,
                                 outcome: CommandOutcome::Completed,
@@ -724,13 +760,13 @@ fn worker_loop(shared: Arc<SharedSession>) {
                         if let Some(clock) = inner.clock.as_mut() {
                             clock.set_state(ClockState::Paused);
                         }
-                        inner.push_event_best_effort(SessionEvent::Error {
+                        inner.push_event(SessionEvent::Error {
                             generation,
                             error: err.clone(),
                         });
                         inner.transition_to(PlaybackState::Failed);
                         if let Some(req) = completed_req {
-                            inner.push_event_best_effort(SessionEvent::CommandFinished {
+                            inner.push_event(SessionEvent::CommandFinished {
                                 request_id: req.request_id,
                                 kind,
                                 outcome: CommandOutcome::Failed(err),
@@ -875,7 +911,7 @@ fn worker_loop(shared: Arc<SharedSession>) {
                                     clock.set_state(ClockState::Paused);
                                 }
                                 inner.transition_to(PlaybackState::Failed);
-                                inner.push_event_best_effort(SessionEvent::Error {
+                                inner.push_event(SessionEvent::Error {
                                     generation: my_gen,
                                     error: err,
                                 });
@@ -898,14 +934,14 @@ fn worker_loop(shared: Arc<SharedSession>) {
                         if inner.state == PlaybackState::Buffering && !inner.pcm_queue.is_empty() {
                             inner.transition_to(PlaybackState::Playing);
                         }
-                        finish_empty_eof_if_applicable(&mut inner);
+                        inner.finish_if_drained();
                     }
                     DecodeStep::Failed(err) => {
                         inner.last_error = Some(err.clone());
                         if let Some(clock) = inner.clock.as_mut() {
                             clock.set_state(ClockState::Paused);
                         }
-                        inner.push_event_best_effort(SessionEvent::Error {
+                        inner.push_event(SessionEvent::Error {
                             generation: my_gen,
                             error: err.clone(),
                         });

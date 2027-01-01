@@ -58,7 +58,7 @@ stateDiagram-v2
 - **Generation fencing (`worker.rs`)**: The background decode worker exclusively owns `BoundedDecoder` (no temporary decoder borrows are shared across threads). Before and after every open, seek, and decode step, the worker checks `active_generation == ticket`. Superseded operations discard their output under the session mutex without modifying `FakeClock`, `SessionSnapshot`, or `NullSink`.
 - **Bounded event queue (`BoundedEventQueue`, default and hard cap `256`)**:
   - `SessionEvent::Progress` updates are coalesced in place so high-frequency progress notifications cannot starve control events.
-  - Terminal and state events (`CommandFinished`, `StateChanged`, `EndOfStream`, `Error`) are **never silently dropped**. When full, a queued `Progress` event is evicted first; if all slots hold unpolled terminal/state events, new commands fail explicitly with `EngineError::EventQueueFull { capacity }` until the caller calls `poll_events()`.
+  - The session reserves slots for state changes, command completion and possible worker errors before accepting a command. A queued `Progress` may be evicted to deliver a terminal event. If there is insufficient room, even `close()` returns `EngineError::EventQueueFull { capacity }` before changing state. Drain pending events with `poll_events()` and retry. An empty queue needs at least four slots for open, five for play from Ready and six for seek. Smaller queues are useful for testing individual commands.
 - **Immutable snapshots (`Session::snapshot`)**: Returns a cloned `SessionSnapshot` including `state`, `generation`, `format`, `selected_track`, `segment`, `volume`, `output_mode`, `audible_output: false`, `clock: Option<ClockSnapshot>`, buffer depth/peak metrics, discarded prefix/stale counters, `worker_alive`, `sink_connected`, and `last_error`.
 
 ## Accurate Seek, Prefix Trimming, Half-Open Segments & EOF Drain
@@ -67,7 +67,8 @@ stateDiagram-v2
 - **Decoded-prefix trimming**: After `BoundedDecoder::seek(target)` lands on a container/packet boundary `<= target` (such as FLAC blocks or MP3 CBR/VBR MPEG frames), the worker computes `target_frame = target.to_frames(sample_rate, Rounding::Ceil)` and discards every decoded frame `< target_frame`, recording the count in `SessionSnapshot::discarded_prefix_frames`. If natural EOF occurs before `target_frame`, prefix discard clears cleanly without fabricating PCM.
 - **`pause-then-seek`**: Seeking from `Ready`, `Paused`, or `Ended` sets `resume_after_seek = false`, keeps `FakeClock` in `ClockState::Paused`, settles in `PlaybackState::Paused`, and submits zero frames to `NullSink`. Rapid repeated seeks while paused preserve `resume_after_seek = false`.
 - **Half-open segments `[start, end)`**: Per [ADR 0002](adr/0002-clock.md), a `Segment` maps to the exact sample frame interval `[start.to_frames(R, Rounding::Ceil), end.to_frames(R, Rounding::Ceil))`. Every emitted frame satisfies `segment.contains(frame_time)`, and no frame at or past `segment.end()` is ever committed. Seeking outside `[segment.start(), segment.end()]` returns `Err(EngineError::OutOfBounds)`; assigning a segment from another track returns `Err(EngineError::WrongTrack)`.
-- **Natural EOF drain**: Reaching decoder EOF or a segment right endpoint marks `decoder_eof = true` while staying in `Playing`. The session transitions `Playing -> Ended` and emits `SessionEvent::EndOfStream` **only after** `pcm_queue` is empty, all decoded frames have been submitted to `NullSink`, and `report_presented` confirms `presented >= decoded`.
+- **Natural EOF drain**: The worker and presentation callback both check for completion. Decoder EOF and the last presentation report can arrive in either order. The session emits one `EndOfStream` after the queue is empty and all decoded frames have been submitted and presented. Seeking directly to the end produces no frames and needs no presentation callback.
+- **Output interruption**: `submit_to_sink` detects a disconnected sink on a write. With no PCM queued it returns `Ok(0)`. A failed write preserves the unsubmitted frames and freezes the clock until reconnection and `recover_sink()`.
 - **Stale / wrong-track / frozen reports**: `report_presented(key, ticks, base, confidence)` delegates directly to `mediafacet-core`'s `FakeClock::report`. Reports with an old `Generation` (`StaleGeneration`), mismatched `Track` (`WrongTrack`), or non-running clock (`Frozen`) fail with `EngineError::Timeline(...)` without mutating playback state; stale and wrong-track rejections increment `rejected_stale_reports`.
 
 ## Application Volume & Resource Bounds
@@ -80,7 +81,7 @@ stateDiagram-v2
   - `max_buffer_bytes`: default `4 MiB`, hard ceiling `4 MiB` (`4_194_304` bytes; minimum `1024`)
   - `max_event_queue`: default `256`, hard ceiling `256`
   - `decode`: inherits `mediafacet_decode::DecodeLimits` (256 KiB probe, 64 KiB metadata, 512 KiB per-step read, 1024 max frames/block)
-  - When the PCM queue reaches its frame or byte ceiling, the decode worker slices partial blocks into a worker-local stash (at most one `DecodedBlock`) and sleeps on a `Condvar` until consumer submissions free capacity. `queued_frames` and `queued_bytes` never exceed the configured caps.
+  - The worker fills to the target duration, capped by both hard limits. It retains at most one partial block and waits on a `Condvar` until submissions free space. `wait_settled()` can return after the first block. Use `wait_for_buffered_frames(n)` to wait for more data and check the returned depth, which may be lower at the target, at EOF or when playback stops.
 
 ## Capability & Degradation Contract
 
@@ -112,4 +113,6 @@ cargo run --locked -p mediafacet-cli --bin mediafacet -- simulate --self-test
 cargo run --locked -p mediafacet-cli --bin mediafacet -- simulate crates/mediafacet-decode/tests/fixtures/pulse.mp3 --seek-ms 500 --volume 0.5
 ```
 
-Every `probe` and `simulate` run prints `output_mode=HeadlessNullSink` and `audible_output=false`. Missing or malformed files exit with a non-zero status code and write an error message to `stderr`.
+`simulate` applies requested positions in order before starting playback. A final seek to the exact track or segment end succeeds with zero rendered frames. A position beyond the end is rejected.
+
+Successful `probe` and `simulate` runs print `output_mode=HeadlessNullSink` and `audible_output=false`. Missing or malformed files exit with a non-zero status code and write an error message to `stderr`.

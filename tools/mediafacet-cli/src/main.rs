@@ -461,15 +461,15 @@ fn run_simulate_path(args: &[String]) -> Result<(), String> {
         let _ = session.wait_settled();
     }
 
-    session.play().map_err(|e| e.to_string())?;
-    let _ = session.wait_settled();
-
+    // Apply all requested positions while paused. The final position may
+    // legitimately be the track or segment end, with zero frames to render.
     for ms in seeks_ms {
+        session.poll_events();
         session
             .seek(ms_time(ms)?)
             .map_err(|e| format!("seek({ms}ms) failed: {e}"))?;
         let settled = session.wait_settled();
-        if settled.state != PlaybackState::Playing {
+        if settled.state != PlaybackState::Paused {
             let _ = session.close();
             return Err(format!(
                 "seek({ms}ms) entered unexpected state {:?}",
@@ -478,6 +478,7 @@ fn run_simulate_path(args: &[String]) -> Result<(), String> {
         }
     }
 
+    session.play().map_err(|e| e.to_string())?;
     loop {
         let snap = session.snapshot();
         match snap.state {
@@ -559,5 +560,29 @@ fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulation_accepts_the_segment_end_and_rejects_positions_past_it() {
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/mediafacet-decode/tests/fixtures/pulse.flac"
+        );
+        let simulate = |ms: &str| {
+            run_simulate_path(
+                &[fixture, "--segment-ms", "100:500", "--seek-ms", ms].map(String::from),
+            )
+        };
+        simulate("500").unwrap();
+        assert!(
+            simulate("501")
+                .unwrap_err()
+                .contains("outside track or active segment")
+        );
     }
 }

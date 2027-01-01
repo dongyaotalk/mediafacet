@@ -136,13 +136,10 @@ impl Session {
         if inner.state == PlaybackState::Closed {
             return Err(EngineError::Closed);
         }
-        // Reserve capacity for cancelling any prior request + state transition + open completion.
-        let needed = 2 + usize::from(inner.in_flight.is_some());
-        if !inner.events.can_accept_terminal(needed) {
-            return Err(EngineError::EventQueueFull {
-                capacity: inner.events.capacity(),
-            });
-        }
+        inner.require_events(
+            PlaybackState::Opening,
+            usize::from(inner.in_flight.is_some()),
+        )?;
 
         inner.cancel_in_flight();
         let next_gen = inner.generation.next()?;
@@ -209,11 +206,7 @@ impl Session {
                 });
             }
         }
-        if !inner.events.can_accept_terminal(1) {
-            return Err(EngineError::EventQueueFull {
-                capacity: inner.events.capacity(),
-            });
-        }
+        inner.require_events(inner.state, 1)?;
         let summary = inner.summary.as_ref().ok_or(EngineError::InvalidState {
             state: inner.state,
             operation: "select_track",
@@ -238,7 +231,7 @@ impl Session {
 
         let request_id = inner.allocate_request_id()?;
         inner.selected_track = Some(desc);
-        inner.push_event_best_effort(SessionEvent::CommandFinished {
+        inner.push_event(SessionEvent::CommandFinished {
             request_id,
             kind: CommandKind::SelectTrack,
             outcome: CommandOutcome::Completed,
@@ -256,22 +249,19 @@ impl Session {
         if inner.state == PlaybackState::Closed {
             return Err(EngineError::Closed);
         }
-        if !inner.events.can_accept_terminal(2) {
-            return Err(EngineError::EventQueueFull {
-                capacity: inner.events.capacity(),
-            });
-        }
+        let next = match inner.state {
+            PlaybackState::Ready | PlaybackState::Paused => inner.resume_state(),
+            state => state,
+        };
+        inner.require_events(next, 1)?;
 
         match inner.state {
             PlaybackState::Ready | PlaybackState::Paused => {
                 if let Some(clock) = inner.clock.as_mut() {
                     clock.set_state(ClockState::Running);
                 }
-                if inner.queued_frames > 0 || inner.decoder_eof {
-                    inner.transition_to(PlaybackState::Playing);
-                } else {
-                    inner.transition_to(PlaybackState::Buffering);
-                }
+                inner.transition_to(next);
+                inner.finish_if_drained();
             }
             PlaybackState::Buffering | PlaybackState::Playing => {}
             PlaybackState::Seeking => {
@@ -286,7 +276,7 @@ impl Session {
         }
 
         let request_id = inner.allocate_request_id()?;
-        inner.push_event_best_effort(SessionEvent::CommandFinished {
+        inner.push_event(SessionEvent::CommandFinished {
             request_id,
             kind: CommandKind::Play,
             outcome: CommandOutcome::Completed,
@@ -303,11 +293,13 @@ impl Session {
         if inner.state == PlaybackState::Closed {
             return Err(EngineError::Closed);
         }
-        if !inner.events.can_accept_terminal(2) {
-            return Err(EngineError::EventQueueFull {
-                capacity: inner.events.capacity(),
-            });
-        }
+        let next = match inner.state {
+            PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Ready => {
+                PlaybackState::Paused
+            }
+            state => state,
+        };
+        inner.require_events(next, 1)?;
 
         match inner.state {
             PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Ready => {
@@ -332,7 +324,7 @@ impl Session {
         }
 
         let request_id = inner.allocate_request_id()?;
-        inner.push_event_best_effort(SessionEvent::CommandFinished {
+        inner.push_event(SessionEvent::CommandFinished {
             request_id,
             kind: CommandKind::Pause,
             outcome: CommandOutcome::Completed,
@@ -447,12 +439,10 @@ impl Session {
             }
         }
 
-        let needed = 2 + usize::from(inner.in_flight.is_some());
-        if !inner.events.can_accept_terminal(needed) {
-            return Err(EngineError::EventQueueFull {
-                capacity: inner.events.capacity(),
-            });
-        }
+        inner.require_events(
+            PlaybackState::Seeking,
+            usize::from(inner.in_flight.is_some()),
+        )?;
 
         let (seg_start_frame, seg_end_frame) = match effective_segment {
             Some(seg) => (
@@ -528,14 +518,10 @@ impl Session {
         if inner.state == PlaybackState::Closed {
             return Err(EngineError::Closed);
         }
-        if !inner.events.can_accept_terminal(1) {
-            return Err(EngineError::EventQueueFull {
-                capacity: inner.events.capacity(),
-            });
-        }
+        inner.require_events(inner.state, 1)?;
         inner.volume = normalized;
         let request_id = inner.allocate_request_id()?;
-        inner.push_event_best_effort(SessionEvent::CommandFinished {
+        inner.push_event(SessionEvent::CommandFinished {
             request_id,
             kind: CommandKind::SetVolume,
             outcome: CommandOutcome::Completed,
@@ -552,12 +538,10 @@ impl Session {
             if inner.state == PlaybackState::Closed {
                 return Err(EngineError::Closed);
             }
-            let needed = 2 + usize::from(inner.in_flight.is_some());
-            if !inner.events.can_accept_terminal(needed) {
-                return Err(EngineError::EventQueueFull {
-                    capacity: inner.events.capacity(),
-                });
-            }
+            inner.require_events(
+                PlaybackState::Idle,
+                1 + usize::from(inner.in_flight.is_some()),
+            )?;
             inner.cancel_in_flight();
             let next_gen = inner.generation.next()?;
             inner.generation = next_gen;
@@ -587,7 +571,7 @@ impl Session {
         inner.transition_to(PlaybackState::Idle);
 
         let request_id = inner.allocate_request_id()?;
-        inner.push_event_best_effort(SessionEvent::CommandFinished {
+        inner.push_event(SessionEvent::CommandFinished {
             request_id,
             kind: CommandKind::Stop,
             outcome: CommandOutcome::Completed,
@@ -605,6 +589,10 @@ impl Session {
             if inner.state == PlaybackState::Closed {
                 return Err(EngineError::Closed);
             }
+            inner.require_events(
+                PlaybackState::Closed,
+                1 + usize::from(inner.in_flight.is_some()),
+            )?;
             inner.cancel_in_flight();
             let next_gen = inner.generation.next()?;
             inner.generation = next_gen;
@@ -633,7 +621,7 @@ impl Session {
         inner.transition_to(PlaybackState::Closed);
 
         let request_id = inner.allocate_request_id()?;
-        inner.push_event_best_effort(SessionEvent::CommandFinished {
+        inner.push_event(SessionEvent::CommandFinished {
             request_id,
             kind: CommandKind::Close,
             outcome: CommandOutcome::Completed,
@@ -657,32 +645,27 @@ impl Session {
         if !inner.sink.is_connected() {
             return Err(EngineError::SinkDisconnected);
         }
-        if !inner.events.can_accept_terminal(2) {
-            return Err(EngineError::EventQueueFull {
-                capacity: inner.events.capacity(),
-            });
-        }
+        let next = if inner.resume_after_interrupt {
+            inner.resume_state()
+        } else {
+            PlaybackState::Paused
+        };
+        inner.require_events(next, 1)?;
 
         inner.last_error = None;
-        if inner.resume_after_interrupt {
-            if let Some(clock) = inner.clock.as_mut() {
-                clock.set_state(ClockState::Running);
-            }
-            if inner.queued_frames > 0 || inner.decoder_eof {
-                inner.transition_to(PlaybackState::Playing);
+        if let Some(clock) = inner.clock.as_mut() {
+            clock.set_state(if next == PlaybackState::Paused {
+                ClockState::Paused
             } else {
-                inner.transition_to(PlaybackState::Buffering);
-            }
-        } else {
-            if let Some(clock) = inner.clock.as_mut() {
-                clock.set_state(ClockState::Paused);
-            }
-            inner.transition_to(PlaybackState::Paused);
+                ClockState::Running
+            });
         }
+        inner.transition_to(next);
+        inner.finish_if_drained();
         inner.resume_after_interrupt = false;
 
         let request_id = inner.allocate_request_id()?;
-        inner.push_event_best_effort(SessionEvent::CommandFinished {
+        inner.push_event(SessionEvent::CommandFinished {
             request_id,
             kind: CommandKind::RecoverSink,
             outcome: CommandOutcome::Completed,
@@ -711,7 +694,8 @@ impl Session {
     }
 
     /// Wait deterministically until at least `min_frames` are queued in the PCM buffer,
-    /// decoder EOF is reached, or playback leaves `Buffering`/`Playing`.
+    /// the buffer target is full, decoder EOF is reached, or playback leaves
+    /// `Buffering`/`Playing`.
     pub fn wait_for_buffered_frames(&self, min_frames: usize) -> SessionSnapshot {
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         while inner.queued_frames < min_frames
@@ -744,6 +728,9 @@ impl Session {
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.state == PlaybackState::Closed {
             return Err(EngineError::Closed);
+        }
+        if inner.stopping {
+            return Err(EngineError::Timeline(TimelineError::StaleGeneration));
         }
         if inner.state != PlaybackState::Playing {
             return Err(EngineError::InvalidState {
@@ -810,12 +797,13 @@ impl Session {
                     let _ = take;
                 }
                 Err(EngineError::SinkDisconnected) => {
+                    inner.require_events(PlaybackState::Interrupted, 1)?;
                     inner.resume_after_interrupt = true;
                     inner.last_error = Some(EngineError::SinkDisconnected);
                     if let Some(clock) = inner.clock.as_mut() {
                         clock.set_state(ClockState::Underrun);
                     }
-                    inner.push_event_best_effort(SessionEvent::Error {
+                    inner.push_event(SessionEvent::Error {
                         generation: active_gen,
                         error: EngineError::SinkDisconnected,
                     });
@@ -849,6 +837,9 @@ impl Session {
         if inner.state == PlaybackState::Closed {
             return Err(EngineError::Closed);
         }
+        if inner.stopping {
+            return Err(EngineError::Timeline(TimelineError::StaleGeneration));
+        }
         let Some(clock) = inner.clock.as_mut() else {
             inner.rejected_stale_reports = inner.rejected_stale_reports.saturating_add(1);
             return Err(EngineError::Timeline(TimelineError::StaleGeneration));
@@ -875,28 +866,14 @@ impl Session {
         let pos = snap.position();
         let buffered = inner.queued_frames;
         let gen_id = inner.generation;
-        inner.push_event_best_effort(SessionEvent::Progress {
+        inner.push_event(SessionEvent::Progress {
             generation: gen_id,
             position: pos,
             buffered_frames: buffered,
         });
 
-        // Natural EOF drain completion: only transition to Ended once decoder reached EOF,
-        // queued PCM is empty, all decoded frames were submitted, and presentation caught up.
-        if inner.state == PlaybackState::Playing
-            && inner.decoder_eof
-            && inner.pcm_queue.is_empty()
-            && snap.submitted == snap.decoded
-            && snap.presented.is_some_and(|p| p.position >= snap.decoded)
-        {
-            if let Some(clock_mut) = inner.clock.as_mut() {
-                clock_mut.set_state(ClockState::Paused);
-            }
-            inner.transition_to(PlaybackState::Ended);
-            inner.push_event_best_effort(SessionEvent::EndOfStream {
-                generation: gen_id,
-                position: pos,
-            });
+        inner.finish_if_drained();
+        if inner.state == PlaybackState::Ended {
             self.shared.condvar.notify_all();
         }
         Ok(())
