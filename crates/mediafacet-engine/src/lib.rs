@@ -1,10 +1,11 @@
 //! Headless playback session, accurate seek, segment boundaries and deterministic `NullSink`.
 //!
 //! This crate intentionally operates without audio devices or window systems. Every output
-//! path in M05 uses [`NullSink`] and explicitly reports `audible_output = false`.
+//! path, including the simulated [`transport::Renderer`], reports `audible_output = false`.
 
 pub mod null_sink;
 pub mod session;
+pub mod transport;
 pub mod worker;
 
 pub use null_sink::{NullSink, NullSinkStats, RenderedBlock};
@@ -92,6 +93,8 @@ pub enum PlaybackState {
 pub enum OutputMode {
     /// Deterministic headless sink with no audio hardware (`audible_output == false`).
     HeadlessNullSink,
+    /// Simulated pulls into caller-owned buffers. No device attached.
+    HeadlessCallback,
 }
 
 /// High-level engine capabilities audited for baseline availability and degradation.
@@ -372,6 +375,8 @@ pub enum EngineError {
         operation: &'static str,
     },
     InvalidVolume,
+    OutputFormatMismatch,
+    InputEnded,
     OutOfBounds,
     WrongTrack,
     TrackNotFound(TrackId),
@@ -411,6 +416,8 @@ impl fmt::Display for EngineError {
             Self::InvalidState { state, operation } => {
                 write!(f, "operation '{operation}' is invalid in state {state:?}")
             }
+            Self::OutputFormatMismatch => f.write_str("callback PCM format mismatch"),
+            Self::InputEnded => f.write_str("input ended for this generation"),
             Self::InvalidVolume => f.write_str("volume must be a finite float within 0.0..=1.0"),
             Self::OutOfBounds => f.write_str("position is outside track or active segment bounds"),
             Self::WrongTrack => f.write_str("segment or report does not match the active track"),

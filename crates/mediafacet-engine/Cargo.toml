@@ -18,3 +18,6 @@ mediafacet-decode = { path = "../mediafacet-decode" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+allocation-counter = "=0.8.1"
