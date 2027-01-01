@@ -173,6 +173,14 @@ def audit(binary, inherited):
     return strong
 
 
+if sys.argv[3:] == ["--ffi"]:
+    # Final C host with dead stripping. See docs/ffi.md for the SDK review.
+    STRONG["libSystem"].update("""
+        ___stack_chk_fail ___stack_chk_guard _exit _cos _pow _powf _sin _tan
+        _pthread_cond_broadcast _pthread_cond_destroy _pthread_cond_wait
+    """.split())
+    STRONG["libSystem"].add("____chkstk_darwin" if arch == "x86_64" else "___chkstk_darwin")
+
 imports = audit(root, [])
 if sys.argv[3:] == ["--audio"]:
     for cls in ("AVAudioEngine", "AVAudioSourceNode"):
@@ -231,9 +239,10 @@ self_test() {
 
 case "${1-}" in
   --inspect) [[ $# == 3 ]] || die "usage: --inspect <arm64|x86_64> <binary>"; inspect "$2" "$3"; exit ;;
+  --inspect-ffi) [[ $# == 3 ]] || die "usage: --inspect-ffi <arm64|x86_64> <binary>"; inspect "$2" "$3" --ffi; exit ;;
   --self-test) self_test; exit ;;
   "") ;;
-  *) die "expected --inspect or --self-test" ;;
+  *) die "expected --inspect, --inspect-ffi or --self-test" ;;
 esac
 
 # Use the Xcode and SDK that were reviewed together. Never change xcode-select.

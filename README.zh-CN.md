@@ -8,7 +8,7 @@
 
 MediaFacet（映棱）旨在用 Rust 构建可嵌入音视频内核，先开发本地音频与 macOS 原生参考播放器。
 
-**当前进度**　工作区已有一个无第三方依赖、禁止发布的 Rust 库 `mediafacet-core`。目前仅提供版本常量 `mediafacet_core::VERSION`。解码、播放、SDK、命令行工具和播放器尚未实现。视频是后续研究方向。
+**当前进度**　M07 已提供整数时间轴、本地音频解码、无设备播放会话、实时 PCM 通路、CLI 和[内部 C ABI v1](docs/ffi.md)。宿主可拉取音频并回传呈现位置。真实设备播放、图形播放器和正式 SDK 发行仍在规划中。
 
 ## 构建和测试
 
@@ -16,16 +16,20 @@ MediaFacet（映棱）旨在用 Rust 构建可嵌入音视频内核，先开发�
 
 ```sh
 cargo build --workspace --locked
-cargo test --locked -p mediafacet-core
+cargo test --workspace --locked
+cargo run --locked -p mediafacet-cli --bin mediafacet -- probe --self-test
+cargo run --locked -p mediafacet-cli --bin mediafacet -- simulate --self-test
 ```
 
 完整检查还需要 Bash、Git、Ruby 和 Python 3.11 以上版本。运行 `bash scripts/check.sh`，详见[开发流程](WORKFLOW.md)。
+
+在 macOS 或 Linux 上可单独运行 `bash scripts/test_ffi.sh`，编译并运行独立 C 示例和测试宿主。编译器与目标要求见[嵌入指南](docs/ffi.md)。
 
 ## 为什么要共用一条时间轴？
 
 点击一句歌词重听，或选中一段正文听朗读，都需要找到对应的音频片段、取消上一次跳转，并让文字高亮跟上耳朵听到的内容。解码器处理到的位置可能已经比听众听到的位置提前了好几个缓冲区。
 
-映棱计划由播放会话统一估算设备正在播放的位置，各个应用自行决定怎样显示。这样，即使读者调大字号，整段文字移到了下一页，点击它仍能听到同一段录音。
+映棱的播放会话根据宿主反馈跟踪呈现位置，各个应用自行决定怎样显示。这样，即使读者调大字号，整段文字移到了下一页，点击它仍能听到同一段录音。
 
 ## 开发计划
 
@@ -53,4 +57,4 @@ cargo test --locked -p mediafacet-core
 
 MediaFacet 的原创代码和文档采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可，使用者可任选其一（`MIT OR Apache-2.0`）。
 
-第三方材料沿用各自的许可证。项目参考 [TTPlayer 的固定版本](https://github.com/Sonic853/TTPlayer/tree/672790f47ef6803ca4298307530e37f1ca2ca88c)。详见[来源记录及 MIT 声明](docs/harvest.md)。当前仓库没有引入其实现或资源。
+第三方材料沿用各自的许可证。项目参考 [TTPlayer 的固定版本](https://github.com/Sonic853/TTPlayer/tree/672790f47ef6803ca4298307530e37f1ca2ca88c)。详见[来源记录及 MIT 声明](docs/harvest.md)。M03–M05 适配了少量已核实的 MIT 代码。M07 的接口独立实现，仓库不包含上游媒体资源。

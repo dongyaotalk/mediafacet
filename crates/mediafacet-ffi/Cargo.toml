@@ -1,0 +1,28 @@
+[package]
+name = "mediafacet-ffi"
+description = "Versioned C interface to MediaFacet headless sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "mediafacet_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+mediafacet-core = { path = "../mediafacet-core" }
+mediafacet-decode = { path = "../mediafacet-decode" }
+mediafacet-engine = { path = "../mediafacet-engine" }
+
+[dev-dependencies]
+allocation-counter = "=0.8.1"
+
+# Only the isolated FFI boundary may manipulate host pointers.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

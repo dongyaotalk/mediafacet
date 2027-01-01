@@ -1,5 +1,6 @@
-//! Bounded interleaved f32 transport. Only [Renderer::render] belongs on the
-//! callback thread. The producer, lifecycle and presentation run off-thread.
+//! Bounded interleaved f32 transport. The callback can bind a negotiated
+//! slice with [OutputBuffer::bounded] and call [Renderer::render]. Producer,
+//! lifecycle and presentation operations run off-thread.
 //! See ADR 0003 for the publication, admission and storage invariants.
 
 use crate::{EngineError, SessionLimits};
@@ -411,6 +412,14 @@ fn count(counter: &AtomicU64, frames: usize) {
 /// An initialized device slice with a hard physical size bound. Validate the
 /// host's maximum buffer extent at configuration time, outside the render call.
 pub struct OutputBuffer<'a>(&'a mut [f32]);
+
+impl<'a> OutputBuffer<'a> {
+    /// Bind a host slice after off-thread negotiation. Constant-time even for
+    /// an invalid extent. A rejected slice stays untouched and must not play.
+    pub fn bounded(samples: &'a mut [f32]) -> Option<Self> {
+        (samples.len() <= MAX_CALLBACK_FRAMES * 2).then_some(Self(samples))
+    }
+}
 
 impl Renderer {
     /// Reject a physically impossible host allocation off RT. Negotiated period
