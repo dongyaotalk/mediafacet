@@ -52,6 +52,12 @@ body:
     id: acceptance
     attributes:
       label: Acceptance criteria
-      description: List observable outcomes, tests and exclusions. / 列出可验证的结果、测试和范围外事项。
+      description: |
+        List observable outcomes, failure cases, tests and exclusions. For Rust changes, apply the three criteria in WORKFLOW.md.
+        写明可验证的结果、失败场景、测试和范围外事项。Rust 变更按 WORKFLOW.md 的三项准则设计验收。
+      placeholder: |
+        Data flow / 数据流向 — Who owns the data? Why clone? 数据归谁所有？为何需要克隆？
+        Type boundaries / 类型边界 — Which states and errors are valid? 如何表达合法状态、缺失和失败？
+        Capability contracts / 能力契约 — Which trait and test double exercise failure? 用哪个 Trait 和替身验证失败后的行为？
     validations:
       required: true

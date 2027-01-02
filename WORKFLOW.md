@@ -22,6 +22,30 @@ time-base
 5. Check the native closing link to exactly one earlier issue in this repository. An issue opened later requires a new PR. Run `python3 scripts/check_pr.py --pr 17` from a trusted checkout of the pushed head, replacing 17 with the **PR** number. For an existing trusted base checkout, pass the full reviewed SHA with `--head` and the repository with `--repo`. This uses authenticated GitHub CLI. It checks the owner, slug, branch, SHA and all paginated file paths. After an issue edit, edit the PR description to refresh CI and run the check again before merge.
 6. Verify the actual jobs for that head and resolve review comments. Only merge when authorized. Use squash merge without bypasses, confirm the issue closed, fast-forward local `main` and review the push checks. Delete only the merged topic. If `git branch -d` refuses after a squash, keep the local branch. Never force-delete it. Tags, releases and package publication need separate authorization.
 
+## Rust acceptance
+
+For each Rust change, write the expected behavior and a failure case in the issue before implementation. In the PR, cite the relevant symbol or test for each criterion, or explain why it does not apply. Reviewers check the evidence against the diff before accepting the change. CI verifies the task and runs tests. These design judgments require review.
+
+| Criterion | Acceptance evidence |
+| --- | --- |
+| Data flow | Identify who owns the data and how long consumers need it. Prefer `&T` for reads, `&mut T` for exclusive changes and a move when ownership transfers. For each added or changed `.clone()`, explain why borrowing or moving falls short, what gets copied or shared and the cost. Check allocations and reference counting on real-time paths. |
+| Type boundaries | Put state-specific data in enum variants so contradictory states cannot be constructed. Use `Option` for expected absence and `Result` for failure. Never use `.unwrap()` in business logic or at external input boundaries. Handle errors explicitly or propagate them with `?`. Test the returned error and the state left behind after invalid input. |
+| Capability contracts | Define or reuse a small trait for a replaceable dependency before implementing the module. Keep implementation data private. Have the real adapter and a test double implement the same trait. Inject the double into the unchanged caller, exercise success and deterministic failure offline, and assert the specified recovery, stop or continuation behavior. |
+
+**Example.** In the [decoder tests](crates/mediafacet-decode/tests/decoder.rs), `UnseekableReader` borrows a byte slice and implements `Read` and `Seek`. Its `seek` returns `ErrorKind::Unsupported`. The test calls the production `probe_reader` and checks both `Err(DecodeError::Unseekable)` and that all bytes remain unread.
+
+### Rust 变更验收
+
+设计时先在 Issue 中写明预期行为和失败场景。提交 PR 时逐项列出代码位置或测试名，不适用的项目写明原因。审阅者在验收前对照改动核实证据。CI 检查任务关联并运行测试，以下设计判断由审阅者把关。
+
+| 验收项 | 通过条件 |
+| --- | --- |
+| 数据流向 | 说明数据归谁所有、使用方需要持有多久。只读优先用 `&T`，独占修改用 `&mut T`，移交所有权时优先移动。对每处新增或改动的 `.clone()`，解释为何不能借用或移动、复制了哪些数据或共享了什么句柄，以及成本。实时路径还要核对内存分配和引用计数。 |
+| 类型边界 | 用带数据的枚举让每种状态只携带合法数据，避免构造矛盾状态。用 `Option` 表达允许的缺失，用 `Result` 表达失败。业务逻辑和外部输入边界禁用 `.unwrap()`，显式处理错误或用 `?` 传递。用非法输入测试返回的错误和失败后的状态。 |
+| 能力契约 | 搭模块前先为可替换的依赖定义或复用小型 Trait，隐藏实现内部数据。真实实现和测试替身显式实现同一 Trait。向同一调用方注入替身，无需改动业务逻辑即可离线复现成功与失败，并断言随后按约定恢复、停止或继续。 |
+
+**验收示例**　[解码测试](crates/mediafacet-decode/tests/decoder.rs)中的 `UnseekableReader` 借用字节切片，实现 `Read` 和 `Seek`，让 `seek` 稳定返回 `ErrorKind::Unsupported`。测试调用原有的 `probe_reader`，同时断言返回 `Err(DecodeError::Unseekable)` 且没有消耗任何输入字节。
+
 ## Local checks and CI
 
 With Git, rustup, Python 3.11+ and Ruby installed, run `bash scripts/check.sh` from a clean checkout or after staging new files. It checks the Git index and source records, runs offline contract tests, then formats in check mode, lints, tests and builds the locked workspace. Use `python3 scripts/check_pr.py --fixtures` for offline cases. Check workflow edits with `actionlint .github/workflows/*.yml`.
