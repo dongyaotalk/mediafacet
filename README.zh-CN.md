@@ -51,6 +51,8 @@ cargo run --locked -p mediafacet-cli --bin mediafacet -- simulate --self-test
 
 ## 参与开发
 
+Rust 变更按[三项验收准则](WORKFLOW.md#rust-变更验收)审查数据流向、类型边界和能力契约。
+
 先用[任务模板](https://github.com/dongyaotalk/mediafacet/issues/new?template=work-item.yml)说明范围，再按[开发流程](WORKFLOW.md)提交变更。修改项目介绍时同步更新两份 README。[常规检查](.github/workflows/check.yml)在 Linux 和 Windows 上运行。[macOS 工具链检查](.github/workflows/macos.yml)单独运行，每天北京时间 11:17（03:17 UTC）定时触发，也可手动触发。普通 PR 和 `main` 推送都不会排队或等待 macOS 作业。
 
 ## 许可证

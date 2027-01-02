@@ -51,6 +51,8 @@ Neither architecture has been tested with MediaFacet on Big Sur. Native playback
 
 ## Contributing
 
+For Rust changes, use the [three acceptance criteria](WORKFLOW.md#rust-acceptance) to review data flow, type boundaries and capability contracts.
+
 Start with a [scoped task](https://github.com/dongyaotalk/mediafacet/issues/new?template=work-item.yml) and follow the [workflow](WORKFLOW.md). Keep both READMEs in sync. The [routine checks](.github/workflows/check.yml) run on Linux and Windows. The separate [macOS toolchain check](.github/workflows/macos.yml) runs daily at 03:17 UTC or on manual dispatch. Ordinary pull requests and pushes to `main` do not queue or wait for it.
 
 ## License
